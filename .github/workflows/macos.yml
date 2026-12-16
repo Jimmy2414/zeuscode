@@ -1,0 +1,24 @@
+name: macOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compilar
+        run: cargo build --release -p zeus-app
+      - name: Empaquetar
+        run: |
+          mkdir -p dist
+          cp target/release/zeuscode dist/
+          cd dist && tar -czf zeuscode-macos-arm64.tar.gz zeuscode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zeuscode-macos-arm64
+          path: dist/zeuscode-macos-arm64.tar.gz
