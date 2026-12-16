@@ -1,0 +1,13 @@
+[package]
+name = "zeus-board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeus-core = { path = "../zeus-core" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+

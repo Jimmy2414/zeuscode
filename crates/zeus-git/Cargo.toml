@@ -1,0 +1,9 @@
+[package]
+name = "zeus-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeus-core = { path = "../zeus-core" }
+thiserror.workspace = true

@@ -1,0 +1,3 @@
+// ZeusCode's icon. GPUI loads icon resource 1 (LoadImageW(module, MAKEINTRESOURCE(1), IMAGE_ICON))
+// for the window class, so this one id gives the exe (Explorer), the window and the taskbar icon.
+1 ICON "../../assets/zeuscode.ico"

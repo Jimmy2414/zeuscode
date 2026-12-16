@@ -1,0 +1,1 @@
+{"detected_ports":[{"matching_boards":[{"name":"Arduino Uno","fqbn":"arduino:avr:uno"}],"port":{"address":"COM3","label":"COM3","protocol":"serial","protocol_label":"Serial Port (USB)","properties":{"pid":"0x0043","serialNumber":"123","vid":"0x2341"},"hardware_id":"123"}}]}

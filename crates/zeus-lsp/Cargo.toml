@@ -1,0 +1,11 @@
+[package]
+name = "zeus-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeus-board = { path = "../zeus-board" }
+zeus-core = { path = "../zeus-core" }
+serde_json.workspace = true
+lsp-types = { version = "0.97.0", features = ["proposed"] }

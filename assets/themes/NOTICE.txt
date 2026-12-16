@@ -1,0 +1,2 @@
+Temas tomados de gpui-component (https://github.com/longbridge/gpui-component),
+rev 8a76aa0874f3e4c43236b024b63a66df1a17d5da, licencia Apache-2.0.

@@ -1,0 +1,81 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What the left panel shows under "Archivos": the file tree, or the folder Map.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeftView {
+    #[default]
+    Files,
+    Map,
+}
+
+/// User settings, stored in `%APPDATA%\ZeusCode\settings.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub appearance: Appearance,
+    pub theme: Option<String>,
+    pub lang: Option<String>,
+    /// The user switched off live errors for JS/TS (the ~400 MB TypeScript server).
+    #[serde(default)]
+    pub ts_live_off: bool,
+    /// Height of the bottom panel (output/terminal) in px; clamped on use.
+    #[serde(default)]
+    pub bottom_height: Option<f32>,
+    /// Editor and terminal font size, maybe imported from another editor.
+    #[serde(default)]
+    pub font_size: Option<f32>,
+    /// Last opened folders, newest first (Archivo → Recientes).
+    #[serde(default)]
+    pub recent_folders: Vec<String>,
+    /// Files or Map in the left panel (Ver → Mapa).
+    #[serde(default)]
+    pub left_view: LeftView,
+    /// Width of the Asistente panel in px; clamped on use.
+    #[serde(default)]
+    pub assistant_width: Option<f32>,
+}
+
+const MAX_RECENT: usize = 8;
+
+fn same_folder(a: &str, b: &str) -> bool {
+    let n = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    n(a) == n(b)
+}
+
+/// Puts `folder` first, drops its duplicate (case and slashes ignored, Windows-style) and keeps at most 8.
+pub fn push_recent(list: &mut Vec<String>, folder: &str) {
+    list.retain(|f| !same_folder(f, folder));
+    list.insert(0, folder.to_string());
+    list.truncate(MAX_RECENT);
+}
+
+pub fn settings_dir() -> PathBuf {
+    PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("ZeusCode")
+}
+
+impl Settings {
+    /// Missing or broken file → defaults (never a crash at startup).
+    pub fn load(dir: &Path) -> Settings {
+        std::fs::read_to_string(dir.join("settings.toml"))
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = toml::to_string(self).map_err(std::io::Error::other)?;
+        std::fs::write(dir.join("settings.toml"), text)
+    }
+}

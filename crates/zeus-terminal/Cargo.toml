@@ -1,0 +1,9 @@
+[package]
+name = "zeus-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zeus-core = { path = "../zeus-core" }
+alacritty_terminal = "0.26.0"

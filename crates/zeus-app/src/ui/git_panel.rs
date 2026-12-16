@@ -1,0 +1,739 @@
+//! Git tab: changes, stage/unstage, commit, pull/push (cancellable) and recent history.
+//! Every git command runs off the UI thread.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable as _, Sizable};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use zeus_core::{kill_tree, no_console_window, t, tf, CmdOutput, CommandRunner as _, Lang, SystemRunner};
+use zeus_git::{
+    branches, create_branch, switch_branch, valid_branch_name,
+    activate_history, commit, commit_detail, error_for, is_repo, log, push_args, set_identity, stage, status, unstage, Commit, CommitDetail, FileChange,
+    FileState, GitError, GitProblem, RepoStatus, GIT_ENV,
+};
+
+use crate::ui::connect_card::{ConnectCard, ConnectEvent};
+
+const LANG: Lang = Lang::Es;
+const HISTORY: u32 = 50;
+const REFRESH_EVERY: Duration = Duration::from_secs(5);
+
+pub enum GitPanelEvent {
+    OpenDiff { path: String, staged: bool },
+    /// "Correr en la terminal" from the Connect to GitHub card.
+    RunInTerminal(String),
+    /// Click on a commit of the history: show what it changed.
+    OpenCommit { hash: String },
+    /// Another branch is checked out: the open files and the tree must be read again.
+    BranchChanged,
+    /// 🔀 Crear PR worked: its URL.
+    PrCreated(String),
+    /// 🔀 Open the PR assistant for the current branch.
+    OpenPr(String),
+}
+
+impl EventEmitter<GitPanelEvent> for GitPanel {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remote {
+    Pull,
+    Push,
+}
+
+/// What to retry once git knows the user's name and email.
+#[derive(Clone, Copy)]
+enum AfterIdentity {
+    Commit,
+    Activate,
+}
+
+pub struct GitPanel {
+    root: Option<PathBuf>,
+    is_repo: Option<bool>,
+    status: RepoStatus,
+    history: Vec<Commit>,
+    /// URL of `origin`, shown as "✓ Conectado a …" while the repo is linked.
+    origin: Option<String>,
+    message: Entity<InputState>,
+    name: Entity<InputState>,
+    email: Entity<InputState>,
+    identity_for: Option<AfterIdentity>,
+    working: bool,
+    remote: Option<(Remote, Arc<Mutex<Option<u32>>>)>,
+    problem: Option<String>,
+    connect: Entity<ConnectCard>,
+    show_connect: bool,
+    /// Commit details for the history tooltip, fetched on first hover.
+    details: Arc<Mutex<HashMap<String, CommitDetail>>>,
+    /// Local branches, for the branch menu.
+    branches: Vec<String>,
+    new_branch: Entity<InputState>,
+    show_new_branch: bool,
+    _subs: Vec<Subscription>,
+}
+
+/// `git remote get-url origin`, when the repo is linked.
+fn origin_url(r: &SystemRunner, root: &std::path::Path) -> Option<String> {
+    let args = ["remote".to_string(), "get-url".to_string(), "origin".to_string()];
+    r.run_env("git", &args, Some(root), &GIT_ENV).ok().filter(|o| o.status == 0).map(|o| o.stdout.trim().to_string()).filter(|u| !u.is_empty())
+}
+
+/// Problems the Connect to GitHub card solves: it opens by itself when git reports one.
+fn opens_connect(e: &GitError) -> bool {
+    matches!(e, GitError::Problem(GitProblem::NotARepo | GitProblem::NoUpstream | GitProblem::AuthFailed, _))
+}
+
+/// "hace 5 minutos" from `%at` seconds.
+pub fn relative_time(unix: &str, now: u64) -> String {
+    let Ok(then) = unix.trim().parse::<u64>() else { return unix.to_string() };
+    let s = now.saturating_sub(then);
+    let (n, unit) = match s {
+        0..=59 => return t(LANG, "git.when.now"),
+        60..=3599 => (s / 60, "min"),
+        3600..=86_399 => (s / 3600, "hour"),
+        86_400..=2_591_999 => (s / 86_400, "day"),
+        2_592_000..=31_535_999 => (s / 2_592_000, "month"),
+        _ => (s / 31_536_000, "year"),
+    };
+    let key = format!("git.when.{unit}{}", if n == 1 { "" } else { "s" });
+    tf(LANG, &key, &[("n", &n.to_string())])
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn kind_mark(f: &FileChange) -> &'static str {
+    match f.state {
+        FileState::Added => "A",
+        FileState::Deleted => "D",
+        FileState::Renamed { .. } => "R",
+        FileState::Untracked => "U",
+        FileState::Conflicted => "!",
+        FileState::Modified => "M",
+    }
+}
+
+fn runner() -> SystemRunner {
+    SystemRunner::default()
+}
+
+impl GitPanel {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(REFRESH_EVERY).await;
+            let Ok(due) = this.update(cx, |this, _| this.is_repo == Some(true) && !this.working && this.remote.is_none()) else {
+                break;
+            };
+            if due && this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        let connect = cx.new(|cx| ConnectCard::new(window, cx));
+        let subs = vec![cx.subscribe(&connect, |this, _, ev: &ConnectEvent, cx| match ev {
+            ConnectEvent::Run(line) => cx.emit(GitPanelEvent::RunInTerminal(line.clone())),
+            ConnectEvent::Close => {
+                this.show_connect = false;
+                this.refresh(cx);
+                cx.notify();
+            }
+        })];
+        GitPanel {
+            root: None,
+            is_repo: None,
+            status: RepoStatus::default(),
+            history: Vec::new(),
+            origin: None,
+            message: cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.commit_placeholder"))),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.identity_name"))),
+            email: cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.identity_email"))),
+            identity_for: None,
+            working: false,
+            remote: None,
+            problem: None,
+            connect,
+            show_connect: false,
+            details: Arc::new(Mutex::new(HashMap::new())),
+            branches: Vec::new(),
+            new_branch: cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.new_branch_placeholder"))),
+            show_new_branch: false,
+            _subs: subs,
+        }
+    }
+
+    /// Shows the Connect to GitHub card and checks which steps are missing.
+    pub fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.show_connect = true;
+        self.connect.update(cx, |c, cx| c.check(root, window, cx));
+        cx.notify();
+    }
+
+    pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.root = Some(root);
+        self.is_repo = None;
+        self.status = RepoStatus::default();
+        self.history.clear();
+        self.problem = None;
+        self.show_connect = false;
+        self.refresh(cx);
+    }
+
+    /// Changed files, for the "Git (n)" tab.
+    /// The changed files (relative to the project), for "tests of what changed".
+    pub fn changed_paths(&self) -> Vec<String> {
+        self.status.changes.iter().map(|c| c.path.clone()).collect()
+    }
+
+    pub fn count(&self) -> usize {
+        self.status.changes.len()
+    }
+
+    /// The checked-out branch of the open project (`None` without a repo or with a detached HEAD).
+    pub fn branch(&self) -> Option<String> {
+        self.status.branch.clone()
+    }
+
+    /// Reloads status and history in the background.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = runner();
+                    if !is_repo(&r, &root) {
+                        return (false, None, Ok((RepoStatus::default(), Vec::new(), Vec::new())));
+                    }
+                    let st = status(&r, &root).and_then(|s| log(&r, &root, HISTORY).map(|l| (s, l)));
+                    let local = branches(&r, &root).map(|b| b.local).unwrap_or_default();
+                    (true, origin_url(&r, &root), st.map(|(s, l)| (s, l, local)))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (repo, origin, data) = result;
+                this.is_repo = Some(repo);
+                this.origin = origin;
+                match data {
+                    Ok((s, l, b)) => {
+                        this.status = s;
+                        this.history = l;
+                        this.branches = b;
+                    }
+                    Err(e) => this.problem = Some(e.message(LANG)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a local git action off the UI thread, then refreshes.
+    fn run(
+        &mut self,
+        retry: Option<AfterIdentity>,
+        op: impl FnOnce(&SystemRunner, &std::path::Path) -> Result<(), GitError> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.clone() else { return };
+        self.working = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { op(&runner(), &root) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.working = false;
+                match result {
+                    Ok(()) => {
+                        if matches!(retry, Some(AfterIdentity::Commit)) {
+                            this.message.update(cx, |m, cx| m.set_value("", window, cx));
+                        }
+                    }
+                    Err(GitError::IdentityMissing) | Err(GitError::Problem(GitProblem::NeedsIdentity, _)) => {
+                        this.identity_for = retry;
+                    }
+                    Err(e) => {
+                        if opens_connect(&e) {
+                            this.open_connect(window, cx);
+                        }
+                        this.problem = Some(e.message(LANG));
+                    }
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Switches branch (git refuses, and says why, if local changes would be lost); then the editor reloads.
+    fn switch_to(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_then_reload(move |r, root| switch_branch(r, root, &name), window, cx);
+    }
+
+    fn create_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_branch.read(cx).value().trim().to_string();
+        if !valid_branch_name(&name) {
+            self.problem = Some(GitError::BadBranchName.message(LANG));
+            cx.notify();
+            return;
+        }
+        self.show_new_branch = false;
+        self.new_branch.update(cx, |i, cx| i.set_value("", window, cx));
+        self.run_then_reload(move |r, root| create_branch(r, root, &name), window, cx);
+    }
+
+    /// Like `run`, but tells the workspace to re-read the files when it worked.
+    fn run_then_reload(
+        &mut self,
+        op: impl FnOnce(&SystemRunner, &std::path::Path) -> Result<(), GitError> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.root.clone() else { return };
+        self.working = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { op(&runner(), &root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                match result {
+                    Ok(()) => cx.emit(GitPanelEvent::BranchChanged),
+                    Err(e) => this.problem = Some(e.message(LANG)),
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_stage(&mut self, f: &FileChange, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = vec![f.path.clone()];
+        if f.staged {
+            self.run(None, move |r, d| unstage(r, d, &paths), window, cx);
+        } else {
+            self.run(None, move |r, d| stage(r, d, &paths), window, cx);
+        }
+    }
+
+    fn stage_all(&mut self, staged: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.status.changes.iter().filter(|f| f.staged == staged).map(|f| f.path.clone()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if staged {
+            self.run(None, move |r, d| unstage(r, d, &paths), window, cx);
+        } else {
+            self.run(None, move |r, d| stage(r, d, &paths), window, cx);
+        }
+    }
+
+    fn do_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let msg = self.message.read(cx).value().to_string();
+        self.run(Some(AfterIdentity::Commit), move |r, d| commit(r, d, &msg), window, cx);
+    }
+
+    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(Some(AfterIdentity::Activate), |r, d| activate_history(r, d), window, cx);
+    }
+
+    fn save_identity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_string();
+        let email = self.email.read(cx).value().trim().to_string();
+        if name.is_empty() || !email.contains('@') {
+            self.problem = Some(t(LANG, "git.identity_invalid"));
+            cx.notify();
+            return;
+        }
+        let then = self.identity_for.take();
+        let msg = self.message.read(cx).value().to_string();
+        self.run(
+            then,
+            move |r, d| {
+                set_identity(r, d, &name, &email)?;
+                match then {
+                    Some(AfterIdentity::Commit) => commit(r, d, &msg),
+                    Some(AfterIdentity::Activate) => activate_history(r, d),
+                    None => Ok(()),
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Pull/push as a process of its own so "Cancelar" can stop it (network or sign-in may hang).
+    fn start_remote(&mut self, kind: Remote, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let pid = Arc::new(Mutex::new(None));
+        self.remote = Some((kind, pid.clone()));
+        self.problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let args = match kind {
+                        Remote::Push => push_args(&runner(), &root)?,
+                        Remote::Pull => vec!["pull".into(), "--ff-only".into()],
+                    };
+                    let mut cmd = Command::new("git");
+                    cmd.arg("-c").arg("core.quotePath=false").args(&args).current_dir(&root);
+                    cmd.envs(GIT_ENV.iter().copied()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                    no_console_window(&mut cmd);
+                    let mut child = cmd.spawn().map_err(|e| GitError::Failed(e.to_string()))?;
+                    zeus_core::job::adopt(child.id());
+                    *pid.lock().unwrap() = Some(child.id());
+                    let mut stderr = String::new();
+                    if let Some(mut e) = child.stderr.take() {
+                        let _ = e.read_to_string(&mut stderr);
+                    }
+                    let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                    let cancelled = pid.lock().unwrap().is_none();
+                    if cancelled {
+                        return Ok(true);
+                    }
+                    match error_for(&CmdOutput { status: code, stdout: String::new(), stderr }) {
+                        Some(e) => Err(e),
+                        None => Ok(false),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remote = None;
+                match result {
+                    Ok(true) => this.problem = Some(t(LANG, "git.cancelled")),
+                    Ok(false) => {}
+                    Err(e) => {
+                        if opens_connect(&e) {
+                            this.open_connect(window, cx);
+                        }
+                        this.problem = Some(e.message(LANG));
+                    }
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads a commit's detail in the background the first time the mouse is over it.
+    fn prefetch_detail(&mut self, hash: String, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        if self.details.lock().unwrap().contains_key(&hash) {
+            return;
+        }
+        let details = self.details.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Ok(d) = commit_detail(&runner(), &root, &hash) {
+                    details.lock().unwrap().insert(hash, d);
+                }
+            })
+            .detach();
+    }
+
+    fn cancel_remote(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, pid)) = &self.remote {
+            if let Some(p) = pid.lock().unwrap().take() {
+                kill_tree(p);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_file(&self, ix: usize, f: &FileChange, cx: &mut Context<Self>) -> impl IntoElement {
+        let file = f.clone();
+        let open = f.clone();
+        let sign = if f.staged { "−" } else { "+" };
+        let id = (if f.staged { "staged" } else { "change" }, ix);
+        h_flex()
+            .id(id)
+            .w_full()
+            .px_2()
+            .gap_2()
+            .hover(|s| s.bg(cx.theme().list_hover))
+            .cursor_pointer()
+            .child(div().w(px(14.)).text_color(cx.theme().muted_foreground).child(kind_mark(f)))
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.path.clone()))
+            .child(
+                Button::new(("toggle", ix + if f.staged { 100_000 } else { 0 }))
+                    .ghost()
+                    .xsmall()
+                    .label(sign)
+                    .disabled(self.working)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_stage(&file, window, cx);
+                    })),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(GitPanelEvent::OpenDiff { path: open.path.clone(), staged: open.staged });
+            }))
+    }
+
+    fn render_group(&self, staged: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let files: Vec<FileChange> = self.status.changes.iter().filter(|f| f.staged == staged).cloned().collect();
+        let title = if staged { t(LANG, "git.staged") } else { t(LANG, "git.changes") };
+        let all = if staged { "−" } else { "+" };
+        v_flex()
+            .child(
+                h_flex()
+                    .px_2()
+                    .pt_2()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().text_color(cx.theme().muted_foreground).child(format!("{title} ({})", files.len())))
+                    .when(!files.is_empty(), |row| {
+                        row.child(
+                            Button::new(if staged { "unstage-all" } else { "stage-all" })
+                                .ghost()
+                                .xsmall()
+                                .label(all)
+                                .disabled(self.working)
+                                .on_click(cx.listener(move |this, _, window, cx| this.stage_all(staged, window, cx))),
+                        )
+                    }),
+            )
+            .children(files.iter().enumerate().map(|(i, f)| self.render_file(i, f, cx).into_any_element()))
+    }
+
+    fn render_identity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_2()
+            .gap_1()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .child(div().text_sm().child(t(LANG, "git.identity_title")))
+            .child(Input::new(&self.name).small())
+            .child(Input::new(&self.email).small())
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(t(LANG, "git.identity_note")))
+            .child(
+                Button::new("identity-save")
+                    .primary()
+                    .small()
+                    .label(t(LANG, "git.identity_save"))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_identity(window, cx))),
+            )
+    }
+}
+
+impl Render for GitPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let problem = self.problem.clone().map(|p| div().px_2().py_1().text_sm().text_color(cx.theme().danger).child(p));
+        let identity = self.identity_for.is_some().then(|| self.render_identity(cx));
+        let panel = v_flex().id("git-panel").size_full().overflow_y_scroll().gap_1();
+
+        if self.root.is_none() {
+            return panel.child(div().p_2().text_color(cx.theme().muted_foreground).child(t(LANG, "git.no_folder")));
+        }
+        let connect_btn = div().px_2().pt_2().child(match &self.origin {
+            // Linked: say so all the time; clicking opens the card with the details.
+            Some(url) => Button::new("git-connect")
+                .ghost()
+                .small()
+                .w_full()
+                .label(tf(LANG, "git.connect.connected", &[("url", url)]))
+                .on_click(cx.listener(|this, _, window, cx| this.open_connect(window, cx))),
+            None => Button::new("git-connect")
+                .outline()
+                .small()
+                .w_full()
+                .label(t(LANG, "git.connect.open"))
+                .on_click(cx.listener(|this, _, window, cx| this.open_connect(window, cx))),
+        });
+        let panel = if self.show_connect { panel.child(self.connect.clone()) } else { panel.child(connect_btn) };
+        match self.is_repo {
+            None => return panel.child(div().p_2().text_color(cx.theme().muted_foreground).child(t(LANG, "git.loading"))),
+            Some(false) => {
+                return panel
+                    .p_2()
+                    .child(div().child(t(LANG, "git.no_repo")))
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(t(LANG, "git.no_repo_hint")))
+                    .child(
+                        Button::new("git-init")
+                            .primary()
+                            .small()
+                            .label(t(LANG, "git.init"))
+                            .disabled(self.working)
+                            .on_click(cx.listener(|this, _, window, cx| this.activate(window, cx))),
+                    )
+                    .children(identity)
+                    .children(problem);
+            }
+            Some(true) => {}
+        }
+
+        let st = &self.status;
+        let branch = st.branch.clone().unwrap_or_else(|| t(LANG, "git.detached"));
+        let sync = format!("↑{} ↓{}", st.ahead, st.behind);
+        let staged_count = st.changes.iter().filter(|f| f.staged).count();
+        let has_message = !self.message.read(cx).value().trim().is_empty();
+        let busy = self.working || self.remote.is_some();
+        let remote_row = match &self.remote {
+            Some((kind, _)) => h_flex()
+                .gap_2()
+                .child(div().flex_1().text_sm().child(t(LANG, if *kind == Remote::Push { "git.pushing" } else { "git.pulling" })))
+                .child(
+                    Button::new("git-cancel")
+                        .danger()
+                        .small()
+                        .label(t(LANG, "git.cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_remote(cx))),
+                ),
+            None => h_flex()
+                .gap_2()
+                .child(
+                    Button::new("git-pull")
+                        .ghost()
+                        .small()
+                        .label(t(LANG, "git.pull"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.start_remote(Remote::Pull, window, cx))),
+                )
+                .child(
+                    Button::new("git-push")
+                        .ghost()
+                        .small()
+                        .label(t(LANG, "git.push"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.start_remote(Remote::Push, window, cx))),
+                ),
+        };
+        let now = now_unix();
+        let view = cx.entity();
+        let list = self.branches.clone();
+        let current = st.branch.clone();
+        let branch_menu = Button::new("git-branch")
+            .ghost()
+            .small()
+            .label(format!("⎇ {branch} ▾"))
+            .disabled(busy)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for name in list.iter() {
+                    let v = view.clone();
+                    let n = name.clone();
+                    let is_current = current.as_deref() == Some(name.as_str());
+                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(is_current).on_click(move |_, window, cx| {
+                        if !is_current {
+                            v.update(cx, |this, cx| this.switch_to(n.clone(), window, cx));
+                        }
+                    }));
+                }
+                let v = view.clone();
+                menu.separator().item(PopupMenuItem::new(t(LANG, "git.new_branch")).on_click(move |_, window, cx| {
+                    v.update(cx, |this, cx| {
+                        this.show_new_branch = true;
+                        this.new_branch.update(cx, |i, cx| i.focus(window, cx));
+                        cx.notify();
+                    });
+                }))
+            });
+        let new_branch_row = self.show_new_branch.then(|| {
+            h_flex()
+                .px_2()
+                .pt_1()
+                .gap_1()
+                .child(div().flex_1().child(Input::new(&self.new_branch).small()))
+                .child(Button::new("git-branch-create").primary().small().label(t(LANG, "git.create_branch")).on_click(cx.listener(|this, _, window, cx| this.create_new_branch(window, cx))))
+                .child(Button::new("git-branch-cancel").ghost().small().label("×").on_click(cx.listener(|this, _, _, cx| {
+                    this.show_new_branch = false;
+                    cx.notify();
+                })))
+        });
+        panel
+            .child(
+                h_flex()
+                    .px_2()
+                    .pt_2()
+                    .gap_2()
+                    .child(div().flex_1().child(branch_menu))
+                    .when(st.branch.as_deref().is_some_and(|b| b != "main" && b != "master"), |h| {
+                        h.child(Button::new("git-pr").ghost().small().label(t(LANG, "git.create_pr")).disabled(busy).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(b) = this.status.branch.clone() {
+                                cx.emit(GitPanelEvent::OpenPr(b));
+                            }
+                        })))
+                    })
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(sync)),
+            )
+            .children(new_branch_row)
+            .child(div().px_2().child(remote_row))
+            .children(problem)
+            .child(self.render_group(true, cx))
+            .child(self.render_group(false, cx))
+            .child(
+                v_flex()
+                    .px_2()
+                    .pt_2()
+                    .gap_1()
+                    .child(Input::new(&self.message).small())
+                    .child(
+                        Button::new("git-commit")
+                            .primary()
+                            .small()
+                            .label(t(LANG, "git.commit"))
+                            .disabled(busy || staged_count == 0 || !has_message)
+                            .on_click(cx.listener(|this, _, window, cx| this.do_commit(window, cx))),
+                    ),
+            )
+            .children(identity)
+            .child(div().px_2().pt_3().text_sm().text_color(cx.theme().muted_foreground).child(t(LANG, "git.history")))
+            .children(self.history.iter().enumerate().map(|(i, c)| {
+                let hover_hash = c.hash.clone();
+                let open_hash = c.hash.clone();
+                let tip_hash = c.hash.clone();
+                let subject = c.subject.clone();
+                let details = self.details.clone();
+                v_flex()
+                    .id(("history", i))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.prefetch_detail(hover_hash.clone(), cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(GitPanelEvent::OpenCommit { hash: open_hash.clone() })))
+                    .tooltip(move |window, cx| {
+                        let text = match details.lock().unwrap().get(&tip_hash) {
+                            Some(d) => format!(
+                                "{}\n\n{} · {}\n{}",
+                                d.message,
+                                d.author,
+                                relative_time(&d.when, now_unix()),
+                                crate::ui::commit_view::summary(d)
+                            ),
+                            None => format!("{subject}\n\n{}", t(LANG, "git.commit.click_hint")),
+                        };
+                        Tooltip::new(text).build(window, cx)
+                    })
+                    .child(div().text_sm().whitespace_nowrap().overflow_hidden().text_ellipsis().child(c.subject.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{} · {} · {}", c.hash, c.author, relative_time(&c.when, now))),
+                    )
+            }))
+    }
+}

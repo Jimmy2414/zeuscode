@@ -1,0 +1,9 @@
+/target
+/.superpowers/
+**/.zeuscode/build/
+
+# Claude Code worktrees (agents)
+.claude/worktrees/
+
+# Installer output
+installer/Output/
