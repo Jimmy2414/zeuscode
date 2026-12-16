@@ -14,6 +14,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable as _, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use zeus_core::{kill_tree, no_console_window, t, tf, CmdOutput, CommandRunner as _, Lang, SystemRunner};
 use zeus_git::{
@@ -42,6 +43,8 @@ pub enum GitPanelEvent {
     OpenPr(String),
     /// 🔀 The branch already has a PR: show it next to the code (its number).
     ShowPr(String),
+    /// 🧠 A new chat with this request (resolve the PR's comments).
+    AskAi(String),
 }
 
 impl EventEmitter<GitPanelEvent> for GitPanel {}
@@ -82,8 +85,11 @@ pub struct GitPanel {
     new_branch: Entity<InputState>,
     show_new_branch: bool,
     /// The PR of the current branch (from `gh`), and the branch it was looked up for.
-    pr: Option<crate::model::linear::PrInfo>,
+    pr: Option<crate::model::pr_detail::PrDetail>,
     pr_branch: Option<String>,
+    pr_comments_open: bool,
+    /// The project's e2e scripts (package.json), for "▶ e2e".
+    e2e: Vec<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -175,6 +181,8 @@ impl GitPanel {
             show_new_branch: false,
             pr: None,
             pr_branch: None,
+            pr_comments_open: false,
+            e2e: Vec::new(),
             _subs: subs,
         }
     }
@@ -213,6 +221,80 @@ impl GitPanel {
     }
 
     /// Reloads status and history in the background.
+    /// Under the branch: 💬 the PR's comments (they unfold), 📋 ask for a review, 🧠 resolve the
+    /// comments with the AI and ▶ e2e (the project's scripts, or only the PR's specs).
+    fn render_pr_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.pr.clone()?;
+        let theme = cx.theme().clone();
+        let n = d.comment_count();
+        let open = self.pr_comments_open;
+        let msg = crate::model::pr_detail::review_request_message(&d);
+        let prompt = crate::model::pr_detail::resolve_comments_prompt(&d);
+        let specs = crate::model::e2e::pr_e2e_specs(&d.files.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
+        let scripts = self.e2e.clone();
+        let has_e2e = !scripts.is_empty() || !specs.is_empty();
+        let view = cx.entity();
+        let e2e_menu = Button::new("git-e2e").ghost().xsmall().label(t(LANG, "git.e2e")).dropdown_menu(move |menu, _, _| {
+            let mut menu = menu;
+            if !specs.is_empty() {
+                let (v, line) = (view.clone(), crate::model::e2e::playwright_command(&specs));
+                menu = menu.item(PopupMenuItem::new(tf(LANG, "git.e2e_pr", &[("n", &specs.len().to_string())])).on_click(move |_, _, cx| v.update(cx, |_, cx| cx.emit(GitPanelEvent::RunInTerminal(line.clone())))));
+                menu = menu.separator();
+            }
+            for sc in scripts.iter() {
+                let (v, line) = (view.clone(), format!("npm run {sc}"));
+                menu = menu.item(PopupMenuItem::new(format!("npm run {sc}")).on_click(move |_, _, cx| v.update(cx, |_, cx| cx.emit(GitPanelEvent::RunInTerminal(line.clone())))));
+            }
+            menu
+        });
+        let mut comments: Vec<(String, String, String)> = Vec::new();
+        for (who, state, text) in d.reviews.iter().filter(|r| !r.2.trim().is_empty()) {
+            comments.push((format!("{who} · {state}"), String::new(), text.clone()));
+        }
+        for (who, place, text) in d.inline.iter() {
+            comments.push((who.clone(), place.clone(), text.clone()));
+        }
+        for (who, text) in d.comments.iter() {
+            comments.push((who.clone(), String::new(), text.clone()));
+        }
+        Some(
+            v_flex()
+                .mx_2()
+                .mt_1()
+                .p_2()
+                .gap_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(Button::new("git-pr-comments").ghost().xsmall().label(format!("💬 {} {}", n, t(LANG, "git.comments"))).disabled(n == 0).on_click(cx.listener(|this, _, _, cx| {
+                            this.pr_comments_open = !this.pr_comments_open;
+                            cx.notify();
+                        })))
+                        .child(Button::new("git-pr-ask").ghost().xsmall().label(t(LANG, "git.ask_review")).on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(msg.clone()));
+                            window.push_notification(t(LANG, "git.ask_review_copied"), cx);
+                        }))
+                        .when(n > 0 && d.info.state == "OPEN", |h| {
+                            h.child(Button::new("git-pr-ai").ghost().xsmall().label(t(LANG, "git.resolve_ai")).on_click(cx.listener(move |_, _, _, cx| cx.emit(GitPanelEvent::AskAi(prompt.clone())))))
+                        })
+                        .when(has_e2e, |h| h.child(e2e_menu)),
+                )
+                .when(open, |v| {
+                    v.children(comments.into_iter().take(30).map(|(who, place, text)| {
+                        v_flex()
+                            .pt_1()
+                            .child(h_flex().gap_2().child(div().text_size(px(11.5)).font_weight(FontWeight::BOLD).text_color(theme.foreground).child(who)).when(!place.is_empty(), |h| h.child(div().text_size(px(11.)).font_family(theme.mono_font_family.clone()).text_color(theme.cyan).child(place))))
+                            .child(div().text_size(px(11.5)).text_color(theme.secondary_foreground).child(crate::model::linear::readable_description(&text).chars().take(600).collect::<String>()))
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Looks up the PR of the current branch (network: only when the branch changes or on ↻).
     pub fn refresh_pr(&mut self, cx: &mut Context<Self>) {
         let (Some(root), Some(branch)) = (self.root.clone(), self.status.branch.clone()) else { return };
@@ -222,16 +304,24 @@ impl GitPanel {
             let pr = cx
                 .background_executor()
                 .spawn(async move {
-                    let mut cmd = std::process::Command::new("gh");
-                    cmd.args(["pr", "view", &b, "--json", crate::model::linear::PR_FIELDS]).current_dir(&root);
-                    zeus_core::no_console_window(&mut cmd);
-                    let out = cmd.output().ok()?;
-                    crate::model::linear::parse_pr_list(&format!("[{}]", String::from_utf8_lossy(&out.stdout).trim())).into_iter().next()
+                    let gh = |args: &[&str]| {
+                        let mut cmd = std::process::Command::new("gh");
+                        cmd.args(args).current_dir(&root);
+                        zeus_core::no_console_window(&mut cmd);
+                        cmd.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    };
+                    let e2e = std::fs::read_to_string(root.join("package.json")).map(|t| crate::model::e2e::e2e_scripts(&t)).unwrap_or_default();
+                    let mut pr = gh(&["pr", "view", &b, "--json", crate::model::pr_detail::DETAIL_FIELDS]).and_then(|j| crate::model::pr_detail::parse_pr_detail(&j));
+                    if let Some(d) = pr.as_mut() {
+                        let path = format!("repos/{{owner}}/{{repo}}/pulls/{}/comments", d.info.number);
+                        d.inline = gh(&["api", &path]).map(|j| crate::model::pr_detail::parse_inline_comments(&j)).unwrap_or_default();
+                    }
+                    (pr, e2e)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.status.branch.as_deref() == Some(branch.as_str()) {
-                    this.pr = pr;
+                    (this.pr, this.e2e) = pr;
                     cx.notify();
                 }
             });
@@ -702,13 +792,14 @@ impl Render for GitPanel {
                     .child(div().flex_1().child(branch_menu))
                     .when(st.branch.as_deref().is_some_and(|b| b != "main" && b != "master"), |h| {
                         match self.pr.clone() {
-                            Some(pr) => {
-                                let color = match pr.review.as_str() {
-                                    "APPROVED" => cx.theme().green,
-                                    "CHANGES_REQUESTED" => cx.theme().red,
+                            Some(d) => {
+                                let pr = d.info.clone();
+                                let color = match (pr.state.as_str(), pr.review.as_str()) {
+                                    ("OPEN", "APPROVED") | ("MERGED", _) => cx.theme().green,
+                                    ("OPEN", "CHANGES_REQUESTED") => cx.theme().red,
                                     _ => cx.theme().yellow,
                                 };
-                                h.child(Button::new("git-show-pr").ghost().small().text_color(color).label(pr.short()).tooltip(pr.label()).on_click(cx.listener(move |_, _, _, cx| {
+                                h.child(Button::new("git-show-pr").ghost().small().text_color(color).label(crate::model::pr_detail::git_label(&pr)).tooltip(pr.label()).on_click(cx.listener(move |_, _, _, cx| {
                                     cx.emit(GitPanelEvent::ShowPr(pr.number.to_string()));
                                 })))
                                 .child(Button::new("git-pr-reload").ghost().xsmall().label("↻").on_click(cx.listener(|this, _, _, cx| this.refresh_pr(cx))))
@@ -723,6 +814,7 @@ impl Render for GitPanel {
                     .child(div().text_sm().text_color(cx.theme().muted_foreground).child(sync)),
             )
             .children(new_branch_row)
+            .children(self.render_pr_card(cx))
             .child(div().px_2().child(remote_row))
             .children(problem)
             .child(self.render_group(true, cx))

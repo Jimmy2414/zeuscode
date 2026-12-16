@@ -524,6 +524,10 @@ impl Workspace {
             GitPanelEvent::OpenCommit { hash } => this.open_commit(hash.clone(), window, cx),
             GitPanelEvent::OpenPr(branch) => this.open_pr_assistant(branch.clone(), window, cx),
             GitPanelEvent::ShowPr(target) => this.show_pr(target.clone(), window, cx),
+            GitPanelEvent::AskAi(text) => {
+                this.new_chat(window, cx);
+                this.assistant.update(cx, |p, cx| p.set_input_text(text, window, cx));
+            }
             GitPanelEvent::PrCreated(url) => {
                 window.push_notification(tf(LANG, "git.pr_created", &[("url", url)]), cx);
                 cx.open_url(url);
