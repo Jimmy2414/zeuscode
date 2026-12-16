@@ -27,3 +27,14 @@ fn plan_without_tasks_counts_its_checkboxes() {
     assert!(p.tasks.is_empty());
     assert_eq!(p.progress(), (1, 2));
 }
+
+#[test]
+fn plans_from_a_chosen_folder() {
+    let t = zeus_core::testutil::TempDir::new("plans-chosen");
+    std::fs::create_dir_all(t.path().join("docs/plans")).unwrap();
+    std::fs::write(t.path().join("docs/plans/2026-01-01-agenda.md"), "# Agenda\n\n### Task 1: Uno\n- [ ] a\n").unwrap();
+    let found = zeus_app::model::plans::load_plans_in(t.path(), None);
+    assert_eq!(found.len(), 1, "docs/plans is found on its own");
+    std::fs::create_dir_all(t.path().join("otros")).unwrap();
+    assert!(zeus_app::model::plans::load_plans_in(t.path(), Some("otros")).is_empty(), "the chosen folder wins");
+}

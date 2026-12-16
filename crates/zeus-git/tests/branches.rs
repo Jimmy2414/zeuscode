@@ -31,10 +31,7 @@ fn branch_names_are_checked() {
 
 #[test]
 fn real_repo_create_and_switch() {
-    let cfg = TempDir::new("gitcfg-br");
-    let f = cfg.path().join(".gitconfig");
-    std::fs::write(&f, "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n").unwrap();
-    std::env::set_var("GIT_CONFIG_GLOBAL", &f);
+    identity();
     let r = SystemRunner::default();
     let t = TempDir::new("ramas");
     std::fs::write(t.path().join("a.ino"), "void setup(){}\n").unwrap();
@@ -48,4 +45,33 @@ fn real_repo_create_and_switch() {
     assert!(b.local.contains(&"feat/zoom".to_string()));
     assert!(matches!(create_branch(&r, t.path(), "mal nombre"), Err(GitError::BadBranchName)));
     let _ = r.run("git", &["status".to_string()], Some(t.path()));
+}
+
+#[test]
+fn branch_from_a_chosen_base() {
+    identity();
+    let r = SystemRunner::default();
+    let t = TempDir::new("ramas-base");
+    std::fs::write(t.path().join("a.txt"), "uno\n").unwrap();
+    activate_history(&r, t.path()).unwrap();
+    create_branch(&r, t.path(), "develop").unwrap();
+    std::fs::write(t.path().join("b.txt"), "en develop\n").unwrap();
+    let _ = r.run("git", &["add".into(), ".".into()], Some(t.path()));
+    let _ = r.run("git", &["commit".into(), "-m".into(), "d".into()], Some(t.path()));
+    switch_branch(&r, t.path(), "main").unwrap();
+    zeus_git::create_branch_from(&r, t.path(), "fix/abc-1", "develop").unwrap();
+    assert_eq!(branches(&r, t.path()).unwrap().current.as_deref(), Some("fix/abc-1"));
+    assert!(t.path().join("b.txt").exists(), "born from develop, not from main");
+    assert!(zeus_git::remote_branches(&r, t.path()).unwrap().is_empty(), "no remote in this repo");
+}
+
+/// One git identity for the whole file (tests run in parallel and share the env var, H-86).
+fn identity() {
+    static CFG: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let cfg = TempDir::new("gitcfg-branches");
+        std::fs::write(cfg.path().join(".gitconfig"), "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n").unwrap();
+        cfg
+    });
+    std::env::set_var("GIT_CONFIG_GLOBAL", cfg.path().join(".gitconfig"));
 }

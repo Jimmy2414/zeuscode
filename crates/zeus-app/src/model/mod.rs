@@ -36,3 +36,4 @@ pub mod linear;
 pub mod ai_tasks;
 pub mod practices;
 pub mod report;
+pub mod project_config;

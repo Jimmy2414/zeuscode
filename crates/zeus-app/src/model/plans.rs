@@ -69,7 +69,13 @@ pub fn parse_plan(text: &str) -> Plan {
 
 /// Every plan of the project, newest file name first (they start with the date).
 pub fn load_plans(root: &Path) -> Vec<Plan> {
-    let dir = root.join("docs").join("superpowers").join("plans");
+    load_plans_in(root, None)
+}
+
+/// The plans of `chosen` (relative to the project) or, without one, of the usual folders.
+pub fn load_plans_in(root: &Path, chosen: Option<&str>) -> Vec<Plan> {
+    let Some(rel) = crate::model::project_config::find_plans_dir(root, chosen) else { return Vec::new() };
+    let dir = root.join(rel);
     let Ok(read) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut out: Vec<Plan> = read
         .flatten()

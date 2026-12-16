@@ -339,6 +339,7 @@ pub struct Workspace {
     /// 🎫 Linear issues, and the box to paste the token once.
     linear: linear_panel::LinearView,
     linear_token: Entity<gpui_kit::component::input::InputState>,
+    linear_branch: Entity<gpui_kit::component::input::InputState>,
     /// 2-D: the chat explaining a bug, and the file and line its note goes next to.
     bug_watch: Option<(String, PathBuf, u32)>,
     /// 🐞 breakpoints and the debug session.
@@ -478,6 +479,7 @@ impl Workspace {
             api: Default::default(),
             linear: Default::default(),
             linear_token: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).masked(true).placeholder("lin_api_…")),
+            linear_branch: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx)),
             supa_name: cx.new(|cx| gpui_kit::component::input::InputState::new(window, cx).placeholder(t(LANG, "supa.name_placeholder"))),
             chat_copies: HashMap::new(),
             copy_hints: HashMap::new(),

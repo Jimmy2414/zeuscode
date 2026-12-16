@@ -445,3 +445,17 @@ pub fn restore_checkpoint(runner: &dyn CommandRunner, dir: &Path, commit: &str) 
     }
     git_ok(runner, dir, &["restore", &format!("--source={commit}"), "--worktree", "--", "."]).map(|_| ())
 }
+
+/// `git switch -c <name> <base>`: a new branch born from `base` (local or `origin/…`), checked out.
+pub fn create_branch_from(runner: &dyn CommandRunner, dir: &Path, name: &str, base: &str) -> Result<(), GitError> {
+    if !valid_branch_name(name) {
+        return Err(GitError::BadBranchName);
+    }
+    git_ok(runner, dir, &["switch", "-c", name, base]).map(|_| ())
+}
+
+/// Remote branches (`origin/develop`…), without `origin/HEAD`.
+pub fn remote_branches(runner: &dyn CommandRunner, dir: &Path) -> Result<Vec<String>, GitError> {
+    let out = git_ok(runner, dir, &["branch", "-r", "--format=%(refname:short)"])?;
+    Ok(out.stdout.lines().map(str::trim).filter(|l| !l.is_empty() && !l.ends_with("/HEAD") && l.contains('/')).map(str::to_string).collect())
+}
