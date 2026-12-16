@@ -459,3 +459,8 @@ pub fn remote_branches(runner: &dyn CommandRunner, dir: &Path) -> Result<Vec<Str
     let out = git_ok(runner, dir, &["branch", "-r", "--format=%(refname:short)"])?;
     Ok(out.stdout.lines().map(str::trim).filter(|l| !l.is_empty() && !l.ends_with("/HEAD") && l.contains('/')).map(str::to_string).collect())
 }
+
+/// `git fetch --prune`: brings the remote's new branches (and forgets the deleted ones).
+pub fn fetch(runner: &dyn CommandRunner, dir: &Path) -> Result<(), GitError> {
+    git_ok(runner, dir, &["fetch", "--prune"]).map(|_| ())
+}

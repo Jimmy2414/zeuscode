@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable as _, Sizable};
@@ -45,6 +45,8 @@ pub enum GitPanelEvent {
     ShowPr(String),
     /// 🧠 A new chat with this request (resolve the PR's comments).
     AskAi(String),
+    /// 📂 The branch is open in another folder (worktree): open that folder.
+    OpenFolder(PathBuf),
 }
 
 impl EventEmitter<GitPanelEvent> for GitPanel {}
@@ -88,6 +90,13 @@ pub struct GitPanel {
     pr: Option<crate::model::pr_detail::PrDetail>,
     pr_branch: Option<String>,
     pr_comments_open: bool,
+    /// Remote branches (`origin/…`) for the branch picker.
+    remote_branches: Vec<String>,
+    /// The repo's worktrees: a branch open in another folder cannot be switched to here.
+    worktrees: Vec<zeus_git::Worktree>,
+    /// The branch picker with its search box is open.
+    branch_picker: bool,
+    branch_query: Entity<InputState>,
     /// The project's e2e scripts (package.json), for "▶ e2e".
     e2e: Vec<String>,
     _subs: Vec<Subscription>,
@@ -152,7 +161,12 @@ impl GitPanel {
         })
         .detach();
         let connect = cx.new(|cx| ConnectCard::new(window, cx));
-        let subs = vec![cx.subscribe(&connect, |this, _, ev: &ConnectEvent, cx| match ev {
+        let branch_query = cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.branch_search")));
+        let subs = vec![cx.subscribe(&branch_query, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }), cx.subscribe(&connect, |this, _, ev: &ConnectEvent, cx| match ev {
             ConnectEvent::Run(line) => cx.emit(GitPanelEvent::RunInTerminal(line.clone())),
             ConnectEvent::Close => {
                 this.show_connect = false;
@@ -182,6 +196,10 @@ impl GitPanel {
             pr: None,
             pr_branch: None,
             pr_comments_open: false,
+            remote_branches: Vec::new(),
+            worktrees: Vec::new(),
+            branch_picker: false,
+            branch_query,
             e2e: Vec::new(),
             _subs: subs,
         }
@@ -221,6 +239,73 @@ impl GitPanel {
     }
 
     /// Reloads status and history in the background.
+    /// ⎇ The branch picker: a search box, then local branches and the remote-only ones (a click on
+    /// one of those creates the local branch that follows it). ↻ fetches new ones from the remote.
+    fn render_branch_picker(&self, current: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let query = self.branch_query.read(cx).value().to_string();
+        let found = crate::model::branch_search::search_branches(&query, &self.branches, &self.remote_branches, 150);
+        let total = self.branches.len() + self.remote_branches.len();
+        v_flex()
+            .mx_2()
+            .mt_1()
+            .p_1()
+            .gap_1()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.branch_query).small()))
+                    .child(Button::new("git-fetch").ghost().xsmall().label("↻").tooltip(t(LANG, "git.fetch")).on_click(cx.listener(|this, _, window, cx| {
+                        this.run_then_reload(|r, root| zeus_git::fetch(r, root), window, cx);
+                    })))
+                    .child(Button::new("git-picker-new").ghost().xsmall().label("＋").tooltip(t(LANG, "git.new_branch")).on_click(cx.listener(|this, _, window, cx| {
+                        this.branch_picker = false;
+                        this.show_new_branch = true;
+                        this.new_branch.update(cx, |i, cx| i.focus(window, cx));
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .id("git-picker-list")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .children(found.iter().enumerate().map(|(i, (name, remote))| {
+                        let is_current = current.as_deref() == Some(name.as_str());
+                        let n = name.clone();
+                        let elsewhere = self.root.as_deref().and_then(|here| crate::model::branch_search::open_elsewhere(name, &self.worktrees, here));
+                        let place = elsewhere.as_ref().map(|p| tf(LANG, "git.open_in", &[("path", &p.to_string_lossy())]));
+                        h_flex()
+                            .id(("git-pick", i))
+                            .px_2()
+                            .py(px(3.))
+                            .gap_2()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .child(div().w(px(12.)).text_xs().text_color(theme.green).child(if is_current { "✓" } else { "" }))
+                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).font_family(theme.mono_font_family.clone()).text_color(theme.foreground).child(name.clone()))
+                            .when(*remote, |h| h.child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(t(LANG, "git.remote_tag"))))
+                            .children(place.map(|p| div().max_w(px(150.)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(10.5)).text_color(theme.cyan).child(p)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.branch_picker = false;
+                                match elsewhere.clone() {
+                                    // git refuses one branch in two folders: open the folder where it lives.
+                                    Some(folder) => cx.emit(GitPanelEvent::OpenFolder(folder)),
+                                    None if !is_current => this.switch_to(n.clone(), window, cx),
+                                    None => {}
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(div().px_2().text_size(px(10.5)).text_color(theme.muted_foreground).child(tf(LANG, "git.branch_count", &[("shown", &found.len().to_string()), ("total", &total.to_string())])))
+            .into_any_element()
+    }
+
     /// Under the branch: 💬 the PR's comments (they unfold), 📋 ask for a review, 🧠 resolve the
     /// comments with the AI and ▶ e2e (the project's scripts, or only the PR's specs).
     fn render_pr_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -337,11 +422,13 @@ impl GitPanel {
                 .spawn(async move {
                     let r = runner();
                     if !is_repo(&r, &root) {
-                        return (false, None, Ok((RepoStatus::default(), Vec::new(), Vec::new())));
+                        return (false, None, Ok((RepoStatus::default(), Vec::new(), (Vec::new(), Vec::new(), Vec::new()))));
                     }
                     let st = status(&r, &root).and_then(|s| log(&r, &root, HISTORY).map(|l| (s, l)));
                     let local = branches(&r, &root).map(|b| b.local).unwrap_or_default();
-                    (true, origin_url(&r, &root), st.map(|(s, l)| (s, l, local)))
+                    let remote = zeus_git::remote_branches(&r, &root).unwrap_or_default();
+                    let wts = zeus_git::worktrees(&r, &root).unwrap_or_default();
+                    (true, origin_url(&r, &root), st.map(|(s, l)| (s, l, (local, remote, wts))))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -352,7 +439,7 @@ impl GitPanel {
                     Ok((s, l, b)) => {
                         this.status = s;
                         this.history = l;
-                        this.branches = b;
+                        (this.branches, this.remote_branches, this.worktrees) = b;
                         if this.status.branch != this.pr_branch {
                             this.refresh_pr(cx);
                         }
@@ -661,7 +748,18 @@ impl GitPanel {
 
 impl Render for GitPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem = self.problem.clone().map(|p| div().px_2().py_1().text_sm().text_color(cx.theme().danger).child(p));
+        let problem = self.problem.clone().map(|p| match crate::model::branch_search::used_by_worktree(&p) {
+            Some(folder) => v_flex()
+                .px_2()
+                .py_1()
+                .gap_1()
+                .child(div().text_sm().text_color(cx.theme().warning).child(tf(LANG, "git.in_worktree", &[("path", &folder)])))
+                .child(Button::new("git-open-wt").small().primary().label(tf(LANG, "git.open_folder", &[("path", &folder)])).on_click(cx.listener(move |this, _, _, cx| {
+                    this.problem = None;
+                    cx.emit(GitPanelEvent::OpenFolder(PathBuf::from(folder.clone())));
+                }))),
+            None => v_flex().px_2().py_1().text_sm().text_color(cx.theme().danger).child(p),
+        });
         let identity = self.identity_for.is_some().then(|| self.render_identity(cx));
         let panel = v_flex().id("git-panel").size_full().overflow_y_scroll().gap_1();
 
@@ -742,35 +840,23 @@ impl Render for GitPanel {
                 ),
         };
         let now = now_unix();
-        let view = cx.entity();
-        let list = self.branches.clone();
         let current = st.branch.clone();
         let branch_menu = Button::new("git-branch")
             .ghost()
             .small()
             .label(format!("⎇ {branch} ▾"))
             .disabled(busy)
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for name in list.iter() {
-                    let v = view.clone();
-                    let n = name.clone();
-                    let is_current = current.as_deref() == Some(name.as_str());
-                    menu = menu.item(PopupMenuItem::new(name.clone()).checked(is_current).on_click(move |_, window, cx| {
-                        if !is_current {
-                            v.update(cx, |this, cx| this.switch_to(n.clone(), window, cx));
-                        }
-                    }));
-                }
-                let v = view.clone();
-                menu.separator().item(PopupMenuItem::new(t(LANG, "git.new_branch")).on_click(move |_, window, cx| {
-                    v.update(cx, |this, cx| {
-                        this.show_new_branch = true;
-                        this.new_branch.update(cx, |i, cx| i.focus(window, cx));
-                        cx.notify();
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.branch_picker = !this.branch_picker;
+                if this.branch_picker {
+                    this.branch_query.update(cx, |i, cx| {
+                        i.set_value("", window, cx);
+                        i.focus(window, cx);
                     });
-                }))
-            });
+                }
+                cx.notify();
+            }));
+        let picker = self.branch_picker.then(|| self.render_branch_picker(current.clone(), cx));
         let new_branch_row = self.show_new_branch.then(|| {
             h_flex()
                 .px_2()
@@ -813,6 +899,7 @@ impl Render for GitPanel {
                     })
                     .child(div().text_sm().text_color(cx.theme().muted_foreground).child(sync)),
             )
+            .children(picker)
             .children(new_branch_row)
             .children(self.render_pr_card(cx))
             .child(div().px_2().child(remote_row))

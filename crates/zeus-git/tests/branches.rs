@@ -75,3 +75,22 @@ fn identity() {
     });
     std::env::set_var("GIT_CONFIG_GLOBAL", cfg.path().join(".gitconfig"));
 }
+
+#[test]
+fn switching_to_a_remote_only_branch_creates_it_tracking() {
+    identity();
+    let r = SystemRunner::default();
+    let origin = TempDir::new("ramas-origin");
+    std::fs::write(origin.path().join("a.txt"), "uno\n").unwrap();
+    activate_history(&r, origin.path()).unwrap();
+    create_branch(&r, origin.path(), "fix/abc-9").unwrap();
+    switch_branch(&r, origin.path(), "main").unwrap();
+    let clone = TempDir::new("ramas-clone");
+    let out = r.run("git", &["clone".into(), origin.path().to_string_lossy().into_owned(), clone.path().join("c").to_string_lossy().into_owned()], None).unwrap();
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    let c = clone.path().join("c");
+    zeus_git::fetch(&r, &c).unwrap();
+    assert!(zeus_git::remote_branches(&r, &c).unwrap().contains(&"origin/fix/abc-9".to_string()));
+    switch_branch(&r, &c, "fix/abc-9").unwrap();
+    assert_eq!(branches(&r, &c).unwrap().current.as_deref(), Some("fix/abc-9"));
+}

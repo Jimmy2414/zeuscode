@@ -39,3 +39,4 @@ pub mod report;
 pub mod project_config;
 pub mod pr_detail;
 pub mod e2e;
+pub mod branch_search;
