@@ -3,6 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-latest
@@ -13,12 +16,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Compilar
         run: cargo build --release -p zeus-app
-      - name: Empaquetar
+      - name: Armar ZeusCode.app
         run: |
-          mkdir -p dist
-          cp target/release/zeuscode dist/
-          cd dist && tar -czf zeuscode-macos-arm64.tar.gz zeuscode
+          VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          APP=dist/ZeusCode.app/Contents
+          mkdir -p "$APP/MacOS"
+          cp target/release/zeuscode "$APP/MacOS/zeuscode"
+          cat > "$APP/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>ZeusCode</string>
+            <key>CFBundleDisplayName</key><string>ZeusCode</string>
+            <key>CFBundleIdentifier</key><string>io.github.jimmy2414.zeuscode</string>
+            <key>CFBundleExecutable</key><string>zeuscode</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$VER</string>
+            <key>CFBundleVersion</key><string>$VER</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          PLIST
+          codesign --force --deep --sign - dist/ZeusCode.app
+          cd dist && ditto -c -k --keepParent ZeusCode.app ZeusCode-macos-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: zeuscode-macos-arm64
-          path: dist/zeuscode-macos-arm64.tar.gz
+          name: ZeusCode-macos-arm64
+          path: dist/ZeusCode-macos-arm64.zip
