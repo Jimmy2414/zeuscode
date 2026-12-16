@@ -39,6 +39,24 @@ pub trait CommandRunner: Send + Sync {
     }
 }
 
+/// A shell running `line`: `cmd /C` on Windows (raw, so quotes reach cmd.exe as written),
+/// `sh -c` elsewhere.
+pub fn shell_command(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut cmd = Command::new("cmd");
+        cmd.raw_arg(format!("/C {line}"));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(line);
+        cmd
+    }
+}
+
 /// Child processes must not flash a console window behind the GUI.
 pub fn no_console_window(cmd: &mut Command) {
     #[cfg(windows)]

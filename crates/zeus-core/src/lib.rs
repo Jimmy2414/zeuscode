@@ -8,7 +8,7 @@ mod runner;
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use i18n::{t, tf, Lang};
-pub use runner::{kill_tree, no_console_window, CmdOutput, CommandRunner, FakeRunner, SystemRunner, ToolError};
+pub use runner::{kill_tree, no_console_window, shell_command, CmdOutput, CommandRunner, FakeRunner, SystemRunner, ToolError};
 
 /// Test helpers shared by the workspace crates.
 pub mod testutil {

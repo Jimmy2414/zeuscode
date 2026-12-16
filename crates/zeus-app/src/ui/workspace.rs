@@ -844,12 +844,8 @@ impl Workspace {
             window.push_notification(t(LANG, "newp.busy"), cx);
             return;
         }
-        let mut cmd = Command::new("cmd");
-        {
-            use std::os::windows::process::CommandExt as _;
-            // raw: cmd.exe does not understand Rust's \" escaping of the "@/*" alias.
-            cmd.raw_arg(format!("/C {}", new_project_commands(&p).join(" && ")));
-        }
+        // raw on Windows: cmd.exe does not understand Rust's \" escaping of the "@/*" alias.
+        let mut cmd = zeus_core::shell_command(&new_project_commands(&p).join(" && "));
         cmd.current_dir(&p.parent);
         self.spawn_output(cmd, OutputKind::Process, cx);
         // Follow this very process: if ▶ replaces it, its exit code says nothing about the project.

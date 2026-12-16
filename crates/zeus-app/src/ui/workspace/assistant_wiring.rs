@@ -1141,12 +1141,8 @@ impl Workspace {
             window.push_notification(t(LANG, "ai.busy"), cx);
             return;
         }
-        let mut cmd = Command::new("cmd");
-        {
-            use std::os::windows::process::CommandExt as _;
-            // raw: the quoted prefix path must reach cmd.exe as written.
-            cmd.raw_arg(format!("/C {line}"));
-        }
+        // raw on Windows: the quoted prefix path must reach cmd.exe as written.
+        let mut cmd = zeus_core::shell_command(&line);
         cmd.current_dir(std::env::temp_dir());
         self.spawn_output(cmd, OutputKind::Process, cx);
         // Follow this very process: if ▶ replaces it, its exit code says nothing about the install.

@@ -57,13 +57,35 @@ pub fn delete(name: &str) {
     unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) };
 }
 
-#[cfg(not(windows))]
-pub fn save(_: &str, _: &str) -> std::io::Result<()> {
-    Err(std::io::Error::other("only on Windows"))
+// macOS: the login Keychain, through the system's `security` tool.
+#[cfg(target_os = "macos")]
+pub fn save(name: &str, secret: &str) -> std::io::Result<()> {
+    let out = std::process::Command::new("security")
+        .args(["add-generic-password", "-U", "-a", "zeuscode", "-s", &format!("ZeusCode/{name}"), "-w", secret])
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    }
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn load(name: &str) -> Option<String> {
+    let out = std::process::Command::new("security").args(["find-generic-password", "-a", "zeuscode", "-s", &format!("ZeusCode/{name}"), "-w"]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string()).filter(|s| !s.is_empty())
+}
+#[cfg(target_os = "macos")]
+pub fn delete(name: &str) {
+    let _ = std::process::Command::new("security").args(["delete-generic-password", "-a", "zeuscode", "-s", &format!("ZeusCode/{name}")]).output();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn save(_: &str, _: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("todavía no disponible en este sistema"))
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn load(_: &str) -> Option<String> {
     None
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn delete(_: &str) {}
