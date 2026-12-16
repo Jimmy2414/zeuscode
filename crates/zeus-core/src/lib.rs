@@ -1,6 +1,7 @@
 //! ZeusCode core: running external tools, diagnostics and i18n.
 mod diagnostic;
 mod i18n;
+pub mod paths;
 pub mod log;
 pub mod secret_store;
 pub mod job;

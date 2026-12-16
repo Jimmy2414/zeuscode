@@ -73,7 +73,7 @@ pub fn exe_name(c: Component) -> &'static str {
 
 /// `%LOCALAPPDATA%\ZeusCode\tools`: where downloaded tools live (arduino-cli.exe directly in it).
 pub fn tools_dir() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ZeusCode").join("tools")
+    zeus_core::paths::data_base().join("ZeusCode").join("tools")
 }
 
 /// The folders of `tools` that go in ZeusCode's PATH.
@@ -136,7 +136,7 @@ pub fn detect(c: Component, path_var: &str, tools: &Path) -> Option<PathBuf> {
     let user: Vec<PathBuf> = std::env::split_paths(path_var).collect();
     on(user).or_else(|| on(path_dirs(tools))).or_else(|| match c {
         Component::Claude => {
-            let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+            let home = Some(zeus_core::paths::home());
             zeus_agent::setup::find_claude_in(std::ffi::OsStr::new(path_var), home.as_deref())
         }
         Component::Git => Some(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")).filter(|p| p.is_file()),

@@ -79,8 +79,8 @@ struct PendingImport {
 
 /// Other editors installed on this machine (VS Code, Cursor, Antigravity, Zed).
 fn import_sources() -> Vec<crate::model::import::ImportSource> {
-    let appdata = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
-    let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let appdata = zeus_core::paths::config_base();
+    let home = zeus_core::paths::home();
     crate::model::import::find_sources(&appdata, &home)
 }
 const MAX_TREE_ENTRIES: usize = 5000;
@@ -117,7 +117,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 fn local_app_data() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
+    zeus_core::paths::data_base()
 }
 
 fn tool_dirs() -> Vec<PathBuf> {

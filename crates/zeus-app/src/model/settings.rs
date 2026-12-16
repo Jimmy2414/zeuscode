@@ -61,7 +61,7 @@ pub fn push_recent(list: &mut Vec<String>, folder: &str) {
 }
 
 pub fn settings_dir() -> PathBuf {
-    PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("ZeusCode")
+    zeus_core::paths::config_base().join("ZeusCode")
 }
 
 impl Settings {

@@ -225,7 +225,7 @@ pub fn default_parent(root: Option<&Path>) -> PathBuf {
     if let Some(parent) = root.and_then(Path::parent) {
         return parent.to_path_buf();
     }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let home = zeus_core::paths::home();
     let docs = home.join("Documents");
     if docs.is_dir() {
         docs

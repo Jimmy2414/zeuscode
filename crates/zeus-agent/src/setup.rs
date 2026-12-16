@@ -51,7 +51,7 @@ pub fn launch_command_with_env(node: &Path, tools: &Path, cwd: &Path, claude: Op
 /// `None` means the adapter's bundled CLI is used. Only locates it.
 pub fn find_claude() -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = Some(zeus_core::paths::home());
     find_claude_in(&path, home.as_deref())
 }
 

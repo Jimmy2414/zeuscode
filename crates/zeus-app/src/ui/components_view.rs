@@ -61,7 +61,7 @@ fn reapply_path() {
 }
 
 fn board_data_dir() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ZeusCode").join("board-data")
+    zeus_core::paths::data_base().join("ZeusCode").join("board-data")
 }
 
 impl ComponentsView {

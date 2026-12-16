@@ -6,7 +6,7 @@ use std::path::PathBuf;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 pub fn path() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ZeusCode").join("logs").join("zeuscode.log")
+    crate::paths::data_base().join("ZeusCode").join("logs").join("zeuscode.log")
 }
 
 /// Prepares the file (trimmed when too big) and logs panics with their place.

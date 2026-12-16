@@ -37,7 +37,7 @@ pub fn terminal_is_bash() -> bool {
 }
 
 fn git_dirs() -> Vec<PathBuf> {
-    let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default());
+    let local = zeus_core::paths::data_base();
     let mut dirs = vec![local.join("ZeusCode").join("tools").join("Git"), local.join("Programs").join("Git")];
     for var in ["ProgramFiles", "ProgramW6432"] {
         if let Ok(p) = std::env::var(var) {
