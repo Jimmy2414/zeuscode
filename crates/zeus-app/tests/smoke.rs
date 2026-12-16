@@ -78,7 +78,7 @@ fn ai_keys_exist_in_both_languages() {
         "mode.next_hint", "mode.next_hint_ask", "mode.pick", "mode.pick_ask", "mode.pistas_blocked",
         "bug.explain", "cmd.explain_error",
         "supa.tables", "supa.no_tables", "supa.warnings", "supa.migrations", "supa.new", "supa.name_placeholder", "supa.hint", "api.title", "api.new", "api.none", "api.run",
-        "cmd.arch_new", "cmd.arch_review", "cmd.create_test",
+        "cmd.arch_new", "cmd.arch_review", "cmd.create_test", "menu.help", "help.report", "help.idea", "help.docs", "help.about", "help.about_text",
         "practices.title", "practices.no_env_leak", "practices.linter", "practices.formatter", "practices.tests", "practices.readme", "practices.env_example", "practices.ci", "practices.fix", "practices.ask",
         "pr.title", "pr.no_base", "pr.commits", "pr.files", "pr.message", "pr.draft", "pr.create", "pr.creating", "pr.cmd_hint",
         "linear.need_token", "linear.save", "linear.loading", "linear.none", "linear.start", "linear.started", "linear.failed", "linear.forget",

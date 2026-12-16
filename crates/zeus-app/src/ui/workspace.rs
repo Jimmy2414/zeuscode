@@ -1104,6 +1104,25 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Ayuda → Acerca de ZeusCode: the version, the license and where to give feedback.
+    fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self;
+        window.open_alert_dialog(cx, |dialog, _, _| {
+            dialog
+                .title(format!("ZeusCode {}", env!("CARGO_PKG_VERSION")))
+                .description(t(LANG, "help.about_text"))
+                .close_button(true)
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .w_full()
+                        .child(Button::new("about-repo").ghost().label("GitHub").on_click(|_, _, cx| cx.open_url(crate::model::report::REPO)))
+                        .child(Button::new("about-ok").primary().label("OK").on_click(|_, window, cx| window.close_dialog(cx))),
+                )
+        });
+    }
+
     /// The project switcher and Ctrl+K: open another recent project.
     fn switch_project(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if folder.is_dir() {
@@ -2257,7 +2276,19 @@ impl Workspace {
                 let v = project_view.clone();
                 menu.separator().item(PopupMenuItem::new(t(LANG, "cmd.open_folder")).on_click(move |_, window, cx| v.update(cx, |this, cx| this.on_open_folder(&OpenFolder, window, cx))))
             });
-        h_flex().w_full().px_1().gap_1().border_b_1().border_color(cx.theme().border).child(project_menu).child(file_menu).child(view_menu).child(git_menu)
+        let help_view = cx.entity();
+        let help_menu = Button::new("menu-help").ghost().small().label(t(LANG, "menu.help")).dropdown_menu(move |menu, _, _| {
+            let v = help_view.clone();
+            menu.item(PopupMenuItem::new(t(LANG, "help.report")).on_click(|_, _, cx| {
+                let url = crate::model::report::bug_report_url(env!("CARGO_PKG_VERSION"), &crate::model::report::os_name(), &zeus_core::log::tail(60));
+                cx.open_url(&url);
+            }))
+            .item(PopupMenuItem::new(t(LANG, "help.idea")).on_click(|_, _, cx| cx.open_url(&crate::model::report::idea_url())))
+            .item(PopupMenuItem::new(t(LANG, "help.docs")).on_click(|_, _, cx| cx.open_url(crate::model::report::REPO)))
+            .separator()
+            .item(PopupMenuItem::new(t(LANG, "help.about")).on_click(move |_, window, cx| v.update(cx, |this, cx| this.show_about(window, cx))))
+        });
+        h_flex().w_full().px_1().gap_1().border_b_1().border_color(cx.theme().border).child(project_menu).child(file_menu).child(view_menu).child(git_menu).child(help_menu)
     }
 
     fn render_import_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {

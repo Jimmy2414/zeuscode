@@ -253,7 +253,10 @@ impl Workspace {
                         self.debugger.vars.extend(vars);
                     }
                 }
-                DebugEvent::Failed(m) => self.output.lock().unwrap().push_bytes(format!("{}\n", tf(LANG, "debug.failed", &[("msg", &m)])).as_bytes()),
+                DebugEvent::Failed(m) => {
+                    zeus_core::log::line(&format!("depurador: {m}"));
+                    self.output.lock().unwrap().push_bytes(format!("{}\n", tf(LANG, "debug.failed", &[("msg", &m)])).as_bytes());
+                }
                 DebugEvent::Exited(code) => {
                     let c = code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
                     self.output.lock().unwrap().push_bytes(format!("{}\n", tf(LANG, "debug.ended", &[("code", &c)])).as_bytes());

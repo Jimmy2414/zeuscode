@@ -1,0 +1,23 @@
+name: 🐞 Reportar un problema
+description: Algo no anda como esperabas
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: ¿Qué pasó?
+      description: Qué hiciste, qué esperabas y qué pasó. Una captura ayuda muchísimo.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versión y sistema
+      description: Se completa solo si lo abrís desde Ayuda → Reportar un problema.
+      placeholder: ZeusCode 0.2.0 · Windows 11
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Las últimas líneas del log (se completan solas desde ZeusCode). Revisá que no haya nada privado.
+      render: text

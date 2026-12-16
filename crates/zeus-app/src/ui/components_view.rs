@@ -210,7 +210,10 @@ impl ComponentsView {
                         }
                         Err(e) if e == "cancelled" => this.set(c, State::Missing),
                         Err(e) if e == "hash" => this.set(c, State::Failed(t(LANG, "comp.hash"))),
-                        Err(e) => this.set(c, State::Failed(e)),
+                        Err(e) => {
+                            zeus_core::log::line(&format!("componentes: {} falló: {e}", c.id()));
+                            this.set(c, State::Failed(e));
+                        }
                     }
                     this.recheck(cx);
                     cx.notify();

@@ -12,6 +12,7 @@ use zeus_app::window_title;
 use zeus_core::Lang;
 
 fn main() {
+    zeus_core::log::init(env!("CARGO_PKG_VERSION"));
     // Tools ZeusCode downloaded (Node, Git, arduino-cli) go after the user's own PATH: everything
     // ZeusCode launches finds them. Set before any thread starts.
     let tools = components::tools_dir();

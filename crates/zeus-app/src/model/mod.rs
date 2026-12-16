@@ -35,3 +35,4 @@ pub mod http_client;
 pub mod linear;
 pub mod ai_tasks;
 pub mod practices;
+pub mod report;

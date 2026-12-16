@@ -757,6 +757,7 @@ impl Workspace {
             if let Some(l) = self.live.remove(id) {
                 l.stop();
             }
+            zeus_core::log::line("agente: el proceso de Claude Code terminó");
             // A chat that never had a message cannot be loaded (Claude Code saved nothing): drop
             // the bad id and start it fresh, without an error. Chats saved before this fix had one.
             let unused = self.chats.get(id).is_some_and(|c| c.title.is_empty() && c.session_id.is_some());

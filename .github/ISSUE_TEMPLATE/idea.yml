@@ -1,0 +1,11 @@
+name: 💡 Sugerir una idea
+description: Algo que te gustaría que ZeusCode haga
+labels: [idea]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: ¿Qué te gustaría?
+      description: Contanos qué querés hacer y por qué te serviría.
+    validations:
+      required: true
