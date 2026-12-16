@@ -37,3 +37,4 @@ pub mod ai_tasks;
 pub mod practices;
 pub mod report;
 pub mod project_config;
+pub mod pr_detail;

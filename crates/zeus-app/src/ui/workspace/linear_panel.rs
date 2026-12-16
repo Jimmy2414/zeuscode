@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use crate::model::linear::{branches_for_issue, call, is_review_state, issues_query_for, parse_issues, parse_pr_status, parse_teams, start_mutation, teams_query, Issue, Team, TOKEN_NAME};
+use crate::model::linear::{branches_for_issue, call, is_review_state, issues_query_for, parse_issues, parse_pr_list, parse_pr_status, parse_teams, priority_label, prs_for_issue, readable_description, start_mutation, teams_query, Issue, PrInfo, Team, PR_FIELDS, TOKEN_NAME};
 use crate::model::project_config::ProjectConfig;
 
 #[derive(Clone, Debug, Default)]
@@ -36,6 +36,8 @@ pub(crate) struct LinearView {
     pub settings_open: bool,
     pub teams: Vec<Team>,
     pub config: ProjectConfig,
+    /// The repo's PRs (one `gh pr list` per refresh), matched to issues by key.
+    pub prs: Vec<PrInfo>,
 }
 
 impl Workspace {
@@ -48,16 +50,21 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let config = ProjectConfig::load(&settings_dir(), &root);
-                    let Some(token) = zeus_core::secret_store::load(TOKEN_NAME) else { return (false, config, Ok(Vec::new())) };
-                    let q = issues_query_for(config.linear_team.as_deref(), config.linear_project.as_deref(), config.linear_show_review);
-                    let show_review = config.linear_show_review;
-                    let issues = call(&token, &q).and_then(|j| parse_issues(&j)).map(|v| v.into_iter().filter(|i| show_review || !is_review_state(&i.state)).collect());
-                    (true, config, issues)
+                    let Some(token) = zeus_core::secret_store::load(TOKEN_NAME) else { return (false, config, Ok(Vec::new()), Vec::new()) };
+                    let q = issues_query_for(config.linear_team.as_deref(), config.linear_project.as_deref(), config.linear_everyone);
+                    let hide_review = config.linear_hide_review;
+                    let issues = call(&token, &q).and_then(|j| parse_issues(&j)).map(|v| v.into_iter().filter(|i| !hide_review || !is_review_state(&i.state)).collect());
+                    let mut cmd = Command::new("gh");
+                    cmd.args(["pr", "list", "--state", "all", "--limit", "300", "--json", PR_FIELDS]).current_dir(&root);
+                    no_console_window(&mut cmd);
+                    let prs = cmd.output().ok().map(|o| parse_pr_list(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+                    (true, config, issues, prs)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let (has, config, r) = result;
+                let (has, config, r, prs) = result;
                 this.linear.has_token = has;
+                this.linear.prs = prs;
                 this.linear.config = config;
                 this.linear.loading = false;
                 match r {
@@ -105,7 +112,9 @@ impl Workspace {
         self.linear.start = None;
         cx.notify();
         let Some(root) = self.root.clone() else { return };
-        let (id, key, prs) = (issue.id.clone(), issue.identifier.clone(), issue.prs.clone());
+        let known: Vec<String> = self.linear.prs.iter().map(|p| p.url.clone()).collect();
+        let (id, key) = (issue.id.clone(), issue.identifier.clone());
+        let prs: Vec<String> = issue.prs.iter().filter(|u| !known.contains(u)).cloned().collect();
         cx.spawn(async move |this, cx| {
             let detail = cx
                 .background_executor()
@@ -243,7 +252,7 @@ impl Workspace {
         let mut c = self.linear.config.clone();
         c.linear_team = team;
         c.linear_project = project;
-        c.linear_show_review = show_review;
+        c.linear_hide_review = !show_review;
         let _ = c.save(&settings_dir(), &root);
         self.linear.config = c;
         self.refresh_linear(cx);
@@ -258,7 +267,8 @@ impl Workspace {
         let project_name = cfg.linear_project.as_ref().and_then(|p| projects.iter().find(|x| &x.0 == p)).map(|p| p.1.clone()).unwrap_or_else(|| t(LANG, "linear.all_projects"));
         let teams = self.linear.teams.clone();
         let (v1, v2) = (view.clone(), view.clone());
-        let show_review = cfg.linear_show_review;
+        let show_review = !cfg.linear_hide_review;
+        let everyone = cfg.linear_everyone;
         let team_menu = Button::new("lin-team").small().ghost().label(format!("{team_name} ▾")).dropdown_menu(move |menu, _, _| {
             let mut menu = menu.item({
                 let v = v1.clone();
@@ -301,6 +311,13 @@ impl Workspace {
                     .label(format!("{} {}", if show_review { "☑" } else { "☐" }, t(LANG, "linear.show_review")))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_linear_filter(t3.clone(), p3.clone(), !show_review, cx))),
             )
+            .child(Button::new("lin-everyone").xsmall().ghost().label(format!("{} {}", if everyone { "☑" } else { "☐" }, t(LANG, "linear.everyone"))).on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(root) = this.root.clone() {
+                    this.linear.config.linear_everyone = !everyone;
+                    let _ = this.linear.config.save(&settings_dir(), &root);
+                    this.refresh_linear(cx);
+                }
+            })))
             .into_any_element()
     }
 
@@ -316,12 +333,23 @@ impl Workspace {
             .child(div().flex_none().text_size(px(11.)).font_family(theme.mono_font_family.clone()).text_color(theme.cyan).child(is.identifier.clone()))
             .child(div().flex_1().min_w_0().when(!open, |d| d.overflow_hidden().text_ellipsis().whitespace_nowrap()).text_size(px(12.5)).text_color(theme.foreground).child(is.title.clone()))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_issue(&toggle, cx)));
-        let state = div().pl_4().text_size(px(11.)).text_color(if is.started { theme.yellow } else { theme.muted_foreground }).child(is.state.clone());
+        let matched = prs_for_issue(&is.identifier, &self.linear.prs);
+        let prio = priority_label(is.priority);
+        let state = h_flex()
+            .pl_4()
+            .gap_2()
+            .flex_wrap()
+            .text_size(px(11.))
+            .child(div().text_color(if is.started { theme.yellow } else { theme.muted_foreground }).child(is.state.clone()))
+            .when(!prio.is_empty(), |d| d.child(div().text_color(theme.muted_foreground).child(prio)))
+            .child(div().text_color(theme.muted_foreground).child(if is.assignee.is_empty() { t(LANG, "linear.unassigned") } else { format!("👤 {}", is.assignee) }))
+            .children(matched.first().map(|p| div().text_color(if p.review == "CHANGES_REQUESTED" { theme.red } else { theme.green }).child(p.short())));
         let body = open.then(|| {
             let detail = self.linear.details.get(&is.id).cloned().unwrap_or_default();
             let url = is.url.clone();
-            let desc: String = is.description.chars().take(900).collect();
-            let start_btn = (detail.loaded && detail.branches.is_empty() && self.linear.start.is_none()).then(|| {
+            let desc: String = readable_description(&is.description).chars().take(900).collect();
+            let list_prs: Vec<PrInfo> = matched.iter().map(|p| (*p).clone()).collect();
+            let start_btn = (detail.loaded && detail.branches.is_empty() && list_prs.is_empty() && self.linear.start.is_none()).then(|| {
                 let iss = is.clone();
                 Button::new(("lin-create", i)).xsmall().primary().label(t(LANG, "linear.create_branch")).on_click(cx.listener(move |this, _, window, cx| {
                     let b = iss.branch.clone();
@@ -335,9 +363,13 @@ impl Workspace {
                 .gap_1()
                 .when(!desc.trim().is_empty(), |d| d.child(div().text_size(px(11.5)).text_color(theme.secondary_foreground).child(desc)))
                 .when(!detail.loaded, |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(t(LANG, "linear.checking"))))
+                .children(list_prs.iter().enumerate().map(|(k, p)| {
+                    let n = p.number.to_string();
+                    div().id(("lin-lpr", i * 100 + k)).text_size(px(11.5)).text_color(if p.review == "CHANGES_REQUESTED" { theme.red } else { theme.green }).cursor_pointer().hover(|s| s.underline()).child(format!("🔀 {}", p.label())).on_click(cx.listener(move |this, _, window, cx| this.show_pr(n.clone(), window, cx)))
+                }))
                 .children(detail.prs.iter().enumerate().map(|(k, (u, status))| {
                     let u = u.clone();
-                    div().id(("lin-pr", i * 100 + k)).text_size(px(11.5)).text_color(theme.green).cursor_pointer().hover(|s| s.underline()).child(format!("🔀 {status}")).on_click(move |_, _, cx| cx.open_url(&u))
+                    div().id(("lin-pr", i * 100 + k)).text_size(px(11.5)).text_color(theme.green).cursor_pointer().hover(|s| s.underline()).child(format!("🔀 {status}")).on_click(cx.listener(move |this, _, window, cx| this.show_pr(u.clone(), window, cx)))
                 }))
                 .children(detail.branches.iter().enumerate().map(|(k, b)| {
                     let b2 = b.clone();
@@ -346,7 +378,7 @@ impl Workspace {
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_size(px(11.5)).font_family(theme.mono_font_family.clone()).text_color(theme.foreground).child(format!("⎇ {b}")))
                         .child(Button::new(("lin-go", i * 100 + k)).xsmall().ghost().label(t(LANG, "linear.go_branch")).on_click(cx.listener(move |this, _, window, cx| this.go_to_branch(b2.clone(), window, cx))))
                 }))
-                .when(detail.loaded && detail.branches.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(t(LANG, "linear.no_branch"))))
+                .when(detail.loaded && detail.branches.is_empty() && list_prs.is_empty(), |d| d.child(div().text_xs().text_color(theme.muted_foreground).child(t(LANG, "linear.no_branch"))))
                 .child(h_flex().gap_1().children(start_btn).child(Button::new(("lin-open", i)).xsmall().ghost().label(t(LANG, "linear.open")).on_click(move |_, _, cx| cx.open_url(&url))))
                 .children(self.linear.start.as_ref().filter(|s| s.issue.id == is.id).map(|draft| self.render_start(draft, cx)))
         });

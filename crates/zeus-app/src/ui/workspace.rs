@@ -297,6 +297,8 @@ pub struct Workspace {
     big_diff: Option<Entity<crate::ui::big_diff::BigDiff>>,
     /// 🔀 the PR assistant, in the center.
     pr_view: Option<Entity<crate::ui::pr_view::PrView>>,
+    /// 🔀 A PR shown next to the code (the divider between them drags).
+    pr_side: Option<Entity<crate::ui::pr_side::PrSide>>,
     /// Ver → Componentes (and the installer's checkboxes), in the center.
     components: Option<Entity<crate::ui::components_view::ComponentsView>>,
     /// The Asistente (Claude Code) panel on the right, and whether it is shown.
@@ -451,6 +453,7 @@ impl Workspace {
             big_diff: None,
             components: None,
             pr_view: None,
+            pr_side: None,
             assistant: cx.new(|cx| AssistantPanel::new(window, cx)),
             assistant_open: false,
             live: HashMap::new(),
@@ -520,6 +523,7 @@ impl Workspace {
             GitPanelEvent::RunInTerminal(line) => this.run_in_terminal(line.clone(), window, cx),
             GitPanelEvent::OpenCommit { hash } => this.open_commit(hash.clone(), window, cx),
             GitPanelEvent::OpenPr(branch) => this.open_pr_assistant(branch.clone(), window, cx),
+            GitPanelEvent::ShowPr(target) => this.show_pr(target.clone(), window, cx),
             GitPanelEvent::PrCreated(url) => {
                 window.push_notification(tf(LANG, "git.pr_created", &[("url", url)]), cx);
                 cx.open_url(url);
@@ -1132,6 +1136,34 @@ impl Workspace {
         } else {
             window.push_notification(tf(LANG, "project.gone", &[("path", &folder.to_string_lossy())]), cx);
         }
+    }
+
+    /// 🔀 A PR (number, URL or branch) next to the code; the same one again closes it.
+    pub(crate) fn show_pr(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::pr_side::{PrSide, PrSideEvent};
+        let Some(root) = self.root.clone() else { return };
+        if self.pr_side.as_ref().is_some_and(|p| p.read(cx).target() == target) {
+            self.pr_side = None;
+            cx.notify();
+            return;
+        }
+        let view = cx.new(|cx| PrSide::new(root, target, cx));
+        self._overlay_subs.insert(
+            "pr-side",
+            cx.subscribe_in(&view, window, |this, _, ev: &PrSideEvent, window, cx| {
+                match ev {
+                    PrSideEvent::OpenFile(path) => {
+                        this.diff = None;
+                        this.commit_view = None;
+                        this.open_file(path.clone(), window, cx);
+                    }
+                    PrSideEvent::Close => this.pr_side = None,
+                }
+                cx.notify();
+            }),
+        );
+        self.pr_side = Some(view);
+        cx.notify();
     }
 
     /// 🔀 The PR assistant, in the center.
@@ -2773,6 +2805,20 @@ impl Render for Workspace {
                 (None, Some(c)) => v_flex().w_full().flex_1().min_h_0().child(c.clone()),
                 (None, None) => v_flex().w_full().flex_1().relative().child(editor).child(ctrl_wheel_zoom(cx.entity().downgrade())),
             });
+        // 🔀 A PR open: code | PR side by side, the divider drags.
+        let top = match self.pr_side.clone() {
+            Some(pr) => v_flex()
+                .size_full()
+                .child(
+                    div().flex_1().min_h_0().w_full().child(
+                        h_resizable("code-pr")
+                            .child(resizable_panel().size_range(px(240.)..Pixels::MAX).child(top))
+                            .child(resizable_panel().size(px(440.)).size_range(px(280.)..Pixels::MAX).child(pr)),
+                    ),
+                )
+                .into_any_element(),
+            None => top.into_any_element(),
+        };
         // Editor above, output/terminal below; the divider drags and the editor keeps at least 120 px.
         let center = if self.show_output {
             let view = cx.entity().downgrade();

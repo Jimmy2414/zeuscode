@@ -40,6 +40,8 @@ pub enum GitPanelEvent {
     PrCreated(String),
     /// 🔀 Open the PR assistant for the current branch.
     OpenPr(String),
+    /// 🔀 The branch already has a PR: show it next to the code (its number).
+    ShowPr(String),
 }
 
 impl EventEmitter<GitPanelEvent> for GitPanel {}
@@ -79,6 +81,9 @@ pub struct GitPanel {
     branches: Vec<String>,
     new_branch: Entity<InputState>,
     show_new_branch: bool,
+    /// The PR of the current branch (from `gh`), and the branch it was looked up for.
+    pr: Option<crate::model::linear::PrInfo>,
+    pr_branch: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -168,6 +173,8 @@ impl GitPanel {
             branches: Vec::new(),
             new_branch: cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.new_branch_placeholder"))),
             show_new_branch: false,
+            pr: None,
+            pr_branch: None,
             _subs: subs,
         }
     }
@@ -206,6 +213,32 @@ impl GitPanel {
     }
 
     /// Reloads status and history in the background.
+    /// Looks up the PR of the current branch (network: only when the branch changes or on ↻).
+    pub fn refresh_pr(&mut self, cx: &mut Context<Self>) {
+        let (Some(root), Some(branch)) = (self.root.clone(), self.status.branch.clone()) else { return };
+        self.pr_branch = Some(branch.clone());
+        cx.spawn(async move |this, cx| {
+            let b = branch.clone();
+            let pr = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cmd = std::process::Command::new("gh");
+                    cmd.args(["pr", "view", &b, "--json", crate::model::linear::PR_FIELDS]).current_dir(&root);
+                    zeus_core::no_console_window(&mut cmd);
+                    let out = cmd.output().ok()?;
+                    crate::model::linear::parse_pr_list(&format!("[{}]", String::from_utf8_lossy(&out.stdout).trim())).into_iter().next()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status.branch.as_deref() == Some(branch.as_str()) {
+                    this.pr = pr;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         cx.spawn(async move |this, cx| {
@@ -230,6 +263,9 @@ impl GitPanel {
                         this.status = s;
                         this.history = l;
                         this.branches = b;
+                        if this.status.branch != this.pr_branch {
+                            this.refresh_pr(cx);
+                        }
                     }
                     Err(e) => this.problem = Some(e.message(LANG)),
                 }
@@ -665,11 +701,24 @@ impl Render for GitPanel {
                     .gap_2()
                     .child(div().flex_1().child(branch_menu))
                     .when(st.branch.as_deref().is_some_and(|b| b != "main" && b != "master"), |h| {
-                        h.child(Button::new("git-pr").ghost().small().label(t(LANG, "git.create_pr")).disabled(busy).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(b) = this.status.branch.clone() {
-                                cx.emit(GitPanelEvent::OpenPr(b));
+                        match self.pr.clone() {
+                            Some(pr) => {
+                                let color = match pr.review.as_str() {
+                                    "APPROVED" => cx.theme().green,
+                                    "CHANGES_REQUESTED" => cx.theme().red,
+                                    _ => cx.theme().yellow,
+                                };
+                                h.child(Button::new("git-show-pr").ghost().small().text_color(color).label(pr.short()).tooltip(pr.label()).on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(GitPanelEvent::ShowPr(pr.number.to_string()));
+                                })))
+                                .child(Button::new("git-pr-reload").ghost().xsmall().label("↻").on_click(cx.listener(|this, _, _, cx| this.refresh_pr(cx))))
                             }
-                        })))
+                            None => h.child(Button::new("git-pr").ghost().small().label(t(LANG, "git.create_pr")).disabled(busy).on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(b) = this.status.branch.clone() {
+                                    cx.emit(GitPanelEvent::OpenPr(b));
+                                }
+                            }))),
+                        }
                     })
                     .child(div().text_sm().text_color(cx.theme().muted_foreground).child(sync)),
             )

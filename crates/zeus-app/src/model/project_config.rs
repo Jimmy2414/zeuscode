@@ -12,9 +12,12 @@ pub struct ProjectConfig {
     /// Linear project id (None = the whole team).
     #[serde(default)]
     pub linear_project: Option<String>,
-    /// Also list issues in review (by default only backlog, to do and in progress).
+    /// Hide the issues in review (shown by default: they are the ones with an open PR).
     #[serde(default)]
-    pub linear_show_review: bool,
+    pub linear_hide_review: bool,
+    /// The whole team's issues, not only mine.
+    #[serde(default)]
+    pub linear_everyone: bool,
     /// Plans folder, relative to the project (None = found automatically).
     #[serde(default)]
     pub plans_dir: Option<String>,

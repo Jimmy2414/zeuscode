@@ -18,5 +18,6 @@ pub mod assistant;
 pub mod chat_list;
 pub mod big_diff;
 pub mod components_view;
+pub mod pr_side;
 pub mod pr_view;
 pub mod assistant_card;

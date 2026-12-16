@@ -19,6 +19,109 @@ pub struct Issue {
     pub description: String,
     /// Pull requests linked to the issue (GitHub attachments).
     pub prs: Vec<String>,
+    /// Who it is assigned to ("" when nobody).
+    pub assignee: String,
+    /// Linear's priority: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+    pub priority: u8,
+}
+
+pub fn priority_label(p: u8) -> &'static str {
+    match p {
+        1 => "🔴 Urgente",
+        2 => "🟠 Alta",
+        3 => "🟡 Media",
+        4 => "🔵 Baja",
+        _ => "",
+    }
+}
+
+/// A pull request of the repo, from `gh pr list --json …`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrInfo {
+    pub number: u64,
+    pub title: String,
+    pub head: String,
+    pub base: String,
+    pub state: String,
+    pub draft: bool,
+    pub review: String,
+    pub url: String,
+}
+
+pub const PR_FIELDS: &str = "number,title,headRefName,baseRefName,state,isDraft,reviewDecision,url";
+
+impl PrInfo {
+    fn state_text(&self) -> &'static str {
+        match self.state.as_str() {
+            "OPEN" if self.draft => "borrador",
+            "OPEN" => "abierto",
+            "MERGED" => "mergeado",
+            "CLOSED" => "cerrado",
+            _ => "?",
+        }
+    }
+
+    fn review_text(&self) -> &'static str {
+        match self.review.as_str() {
+            "APPROVED" => "aprobado",
+            "CHANGES_REQUESTED" => "piden cambios",
+            "REVIEW_REQUIRED" => "esperando review",
+            _ => "",
+        }
+    }
+
+    /// "PR #1734 fix/dev-4136 → develop · abierto · aprobado"
+    pub fn label(&self) -> String {
+        let r = self.review_text();
+        format!("PR #{} {} → {} · {}{}", self.number, self.head, self.base, self.state_text(), if r.is_empty() { String::new() } else { format!(" · {r}") })
+    }
+
+    /// For the closed card: "🔀 #1734 aprobado" (the review if any, else the state).
+    pub fn short(&self) -> String {
+        let r = self.review_text();
+        format!("🔀 #{} {}", self.number, if r.is_empty() || self.state != "OPEN" { self.state_text() } else { r })
+    }
+}
+
+pub fn parse_pr_list(json: &str) -> Vec<PrInfo> {
+    let Ok(serde_json::Value::Array(a)) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    a.iter()
+        .filter_map(|v| {
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            Some(PrInfo { number: v["number"].as_u64()?, title: s("title"), head: s("headRefName"), base: s("baseRefName"), state: s("state"), draft: v["isDraft"].as_bool().unwrap_or(false), review: s("reviewDecision"), url: s("url") })
+        })
+        .collect()
+}
+
+fn has_key(text: &str, key: &str) -> bool {
+    let (low, k) = (text.to_lowercase(), key.to_lowercase());
+    low.match_indices(&k).any(|(i, _)| {
+        let before = low[..i].chars().last();
+        let after = low[i + k.len()..].chars().next();
+        before.is_none_or(|c| !c.is_ascii_alphanumeric()) && after.is_none_or(|c| !c.is_ascii_digit())
+    })
+}
+
+/// The PRs whose title or branch carries the issue key (open ones first).
+pub fn prs_for_issue<'a>(key: &str, prs: &'a [PrInfo]) -> Vec<&'a PrInfo> {
+    let mut v: Vec<&PrInfo> = prs.iter().filter(|p| has_key(&p.title, key) || has_key(&p.head, key)).collect();
+    v.sort_by_key(|p| (p.state != "OPEN", std::cmp::Reverse(p.number)));
+    v
+}
+
+/// The description without markdown marks: headings, bold, check boxes and bullets.
+pub fn readable_description(md: &str) -> String {
+    md.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let t = l.trim_start();
+            let t = t.trim_start_matches('#').trim_start();
+            let t = if let Some(r) = t.strip_prefix("- [ ] ") { format!("☐ {r}") } else if let Some(r) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")) { format!("☑ {r}") } else if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) { format!("• {r}") } else { t.to_string() };
+            t.replace("**", "")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A team and its projects, for the settings.
@@ -30,19 +133,21 @@ pub struct Team {
     pub projects: Vec<(String, String)>,
 }
 
-const ISSUE_FIELDS: &str = "id identifier title description branchName url state { name type } team { states(filter: { type: { eq: \"started\" } }) { nodes { id } } } attachments { nodes { url title sourceType } }";
+const ISSUE_FIELDS: &str = "id identifier title description branchName url priority assignee { name } state { name type } team { states(filter: { type: { eq: \"started\" } }) { nodes { id } } } attachments { nodes { url title sourceType } }";
 
-/// Open issues, optionally only one team / project. By default backlog, to do and in progress;
-/// `show_review` adds the started ones in review.
-pub fn issues_query_for(team: Option<&str>, project: Option<&str>, show_review: bool) -> String {
-    let mut filter = String::from("assignee: { isMe: { eq: true } }, state: { type: { in: [\"backlog\", \"unstarted\", \"started\"] } }");
+/// Open issues (backlog, to do, in progress, in review): mine, or the whole team's with `everyone`;
+/// optionally only one team / project.
+pub fn issues_query_for(team: Option<&str>, project: Option<&str>, everyone: bool) -> String {
+    let mut filter = String::from("state: { type: { in: [\"backlog\", \"unstarted\", \"started\"] } }");
+    if !everyone {
+        filter.insert_str(0, "assignee: { isMe: { eq: true } }, ");
+    }
     if let Some(t) = team {
         filter.push_str(&format!(", team: {{ id: {{ eq: \"{t}\" }} }}"));
     }
     if let Some(p) = project {
         filter.push_str(&format!(", project: {{ id: {{ eq: \"{p}\" }} }}"));
     }
-    let _ = show_review; // review states are filtered on our side by name (they are "started" in Linear)
     let q = format!("query {{ issues(first: 100, filter: {{ {filter} }}) {{ nodes {{ {ISSUE_FIELDS} }} }} }}");
     serde_json::json!({ "query": q }).to_string()
 }
@@ -81,18 +186,9 @@ pub fn parse_teams(json: &str) -> Result<Vec<Team>, String> {
 /// Local and remote branches that carry the issue key (`fix/dev-4136`, `feature/dev-4136-agenda`),
 /// remotes without their `origin/` and without repeats. `dev-41360` does not count as `dev-4136`.
 pub fn branches_for_issue(key: &str, local: &[String], remote: &[String]) -> Vec<String> {
-    let k = key.to_lowercase();
-    let has_key = |b: &str| {
-        let low = b.to_lowercase();
-        low.match_indices(&k).any(|(i, _)| {
-            let before = low[..i].chars().last();
-            let after = low[i + k.len()..].chars().next();
-            before.is_none_or(|c| !c.is_ascii_alphanumeric()) && after.is_none_or(|c| !c.is_ascii_digit())
-        })
-    };
     let mut out: Vec<String> = Vec::new();
     for b in local.iter().cloned().chain(remote.iter().map(|r| r.split_once('/').map(|(_, n)| n.to_string()).unwrap_or_else(|| r.clone()))) {
-        if has_key(&b) && !out.contains(&b) {
+        if has_key(&b, key) && !out.contains(&b) {
             out.push(b);
         }
     }
@@ -158,6 +254,8 @@ pub fn parse_issues(json: &str) -> Result<Vec<Issue>, String> {
                     .as_array()
                     .map(|a| a.iter().filter_map(|x| x["url"].as_str()).filter(|u| u.contains("/pull/")).map(str::to_string).collect())
                     .unwrap_or_default(),
+                assignee: n["assignee"]["name"].as_str().unwrap_or_default().to_string(),
+                priority: n["priority"].as_u64().unwrap_or(0).min(4) as u8,
                 identifier,
                 title,
             }
