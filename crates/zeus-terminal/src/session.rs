@@ -190,10 +190,14 @@ impl TerminalSession {
             working_directory: Some(cwd.to_path_buf()),
             drain_on_exit: false,
             env,
+            #[cfg(windows)]
             escape_args: true,
         };
         let pty = tty::new(&options, window_size(cols, rows), 0).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
         let pid = pty.child_watcher().pid().map(|p| p.get()).unwrap_or(0);
+        #[cfg(not(windows))]
+        let pid = pty.child().id();
         // Not in ZeusCode's Job Object: programs the user starts here (a browser, VS Code) must
         // outlive ZeusCode. The shell itself is stopped by kill_tree when the view drops.
         let listener = Listener(shared.clone());
