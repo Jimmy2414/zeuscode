@@ -27,3 +27,12 @@ fn broken_or_private_answers_mean_no_update() {
     assert!(parse_release("not json").is_none());
     assert!(parse_release(r#"{"tag_name":"v0.3.0","assets":[]}"#).is_none(), "no Setup attached");
 }
+
+#[test]
+fn reads_the_changelog_without_the_install_section() {
+    let json = r###"{"tag_name":"v0.2.2","body":"Arreglos.\n\n## Novedades\n- Uno\n\n## Instalar o actualizar\nBajá el Setup.\n","assets":[{"name":"ZeusCode-Setup-0.2.2.exe","browser_download_url":"https://x/ZeusCode-Setup-0.2.2.exe"}]}"###;
+    let r = parse_release(json).unwrap();
+    assert_eq!(r.notes, "Arreglos.\n\n## Novedades\n- Uno");
+    let none = parse_release(JSON).unwrap();
+    assert_eq!(none.notes, "");
+}

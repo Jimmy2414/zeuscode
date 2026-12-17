@@ -2,7 +2,6 @@
 //! ZeusCode: `zeuscode [folder]`
 extern crate gpui_kit as gpui;
 
-use std::path::PathBuf;
 
 use gpui_kit::*;
 use zeus_app::model::components;
@@ -19,7 +18,12 @@ fn main() {
     std::env::set_var("PATH", components::with_tools_path(&std::env::var("PATH").unwrap_or_default(), &components::path_dirs(&tools)));
     let args: Vec<String> = std::env::args().collect();
     let wanted = components::parse_components_arg(&args);
-    let folder = if wanted.is_some() { None } else { args.get(1).map(PathBuf::from) };
+    // No folder given: the last project worked on, so ZeusCode opens where it was left.
+    let folder = if wanted.is_some() {
+        None
+    } else {
+        zeus_app::model::settings::startup_folder(args.get(1).map(String::as_str), &Settings::load(&settings_dir()).recent_folders)
+    };
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         theme::load_bundled(cx);

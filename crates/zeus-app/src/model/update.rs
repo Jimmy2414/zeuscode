@@ -8,6 +8,15 @@ pub struct Release {
     pub version: (u32, u32, u32),
     /// The `ZeusCode-Setup-*.exe` asset.
     pub url: String,
+    /// The release notes (Markdown), without the "Instalar o actualizar" part: in the app the
+    /// button does that.
+    pub notes: String,
+}
+
+/// The changelog to show in the app: the release body up to its install section.
+pub fn changelog(body: &str) -> String {
+    let cut = body.find("## Instalar").unwrap_or(body.len());
+    body[..cut].trim().to_string()
 }
 
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
@@ -23,7 +32,8 @@ pub fn parse_release(json: &str) -> Option<Release> {
         let name = a["name"].as_str()?;
         (name.starts_with("ZeusCode-Setup-") && name.ends_with(".exe")).then(|| a["browser_download_url"].as_str().map(str::to_string))?
     })?;
-    Some(Release { version, url })
+    let notes = changelog(v["body"].as_str().unwrap_or(""));
+    Some(Release { version, url, notes })
 }
 
 /// Whether `latest` is newer than the running `current` ("0.1.0").

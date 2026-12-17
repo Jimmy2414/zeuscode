@@ -44,6 +44,9 @@ pub struct Settings {
     /// Width of the Asistente panel in px; clamped on use.
     #[serde(default)]
     pub assistant_width: Option<f32>,
+    /// The version whose update window got "Más tarde": it does not open by itself again.
+    #[serde(default)]
+    pub update_later: Option<String>,
 }
 
 const MAX_RECENT: usize = 8;
@@ -78,4 +81,13 @@ impl Settings {
         let text = toml::to_string(self).map_err(std::io::Error::other)?;
         std::fs::write(dir.join("settings.toml"), text)
     }
+}
+
+/// The folder ZeusCode opens at startup: the one it was given, or else the last project worked on
+/// (the newest recent folder that still exists).
+pub fn startup_folder(arg: Option<&str>, recents: &[String]) -> Option<PathBuf> {
+    if let Some(a) = arg {
+        return Some(PathBuf::from(a));
+    }
+    recents.iter().map(PathBuf::from).find(|p| p.is_dir())
 }

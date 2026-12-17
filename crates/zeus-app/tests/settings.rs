@@ -17,7 +17,7 @@ fn missing_file_is_default() {
 #[test]
 fn roundtrip_save_load() {
     let d = TempDir::new("cfg");
-    let s = Settings { appearance: Appearance::Dark, theme: Some("Tokyo Night".into()), lang: Some("es".into()), ts_live_off: true, bottom_height: Some(300.), font_size: Some(15.), recent_folders: vec!["C:/a".into()], left_view: LeftView::Files, assistant_width: None };
+    let s = Settings { appearance: Appearance::Dark, theme: Some("Tokyo Night".into()), lang: Some("es".into()), ts_live_off: true, bottom_height: Some(300.), font_size: Some(15.), recent_folders: vec!["C:/a".into()], left_view: LeftView::Files, assistant_width: None, update_later: Some("0.2.3".into()) };
     s.save(d.path()).unwrap();
     assert_eq!(Settings::load(d.path()), s);
 }
@@ -101,4 +101,21 @@ fn assistant_width_roundtrips() {
     // an old settings.toml without the key
     let old: Settings = toml::from_str("appearance = \"dark\"\n").unwrap();
     assert_eq!(old.assistant_width, None);
+}
+
+#[test]
+fn startup_opens_the_last_project_that_still_exists() {
+    use zeus_app::model::settings::startup_folder;
+    let t = TempDir::new("last project");
+    let real = t.path().join("mi-app");
+    std::fs::create_dir_all(&real).unwrap();
+    let gone = t.path().join("borrado").to_string_lossy().into_owned();
+    let recents = vec![gone.clone(), real.to_string_lossy().into_owned()];
+    // No folder given: the newest recent one that still exists.
+    assert_eq!(startup_folder(None, &recents), Some(real.clone()));
+    // A folder given on the command line always wins.
+    assert_eq!(startup_folder(Some("C:/otra"), &recents), Some(std::path::PathBuf::from("C:/otra")));
+    // Nothing recent left: start empty.
+    assert_eq!(startup_folder(None, &[gone]), None);
+    assert_eq!(startup_folder(None, &[]), None);
 }

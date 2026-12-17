@@ -591,7 +591,14 @@ impl Workspace {
         // Is there a newer ZeusCode? (GitHub releases; silent when offline or the repo is private.)
         cx.spawn(async move |this, cx| {
             let found = cx.background_executor().spawn(async { crate::model::update::check(env!("CARGO_PKG_VERSION")) }).await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The window opens by itself once per version: after "Más tarde" only the ⬆ button opens it.
+                if let Some(rel) = found.clone() {
+                    let v = version_text(rel.version);
+                    if this.settings.update_later.as_deref() != Some(v.as_str()) {
+                        this.show_update(rel, window, cx);
+                    }
+                }
                 this.update = found;
                 cx.notify();
             });
@@ -957,6 +964,49 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// "ZeusCode X está disponible": what's new (the release notes) and Actualizar ahora / Más tarde.
+    fn show_update(&mut self, rel: crate::model::update::Release, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.entity();
+        let v = version_text(rel.version);
+        let notes = if rel.notes.is_empty() { t(LANG, "update.no_notes") } else { rel.notes.clone() };
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (later_ws, now_ws, now_rel, later_v) = (ws.clone(), ws.clone(), rel.clone(), v.clone());
+            dialog
+                .title(tf(LANG, "update.title", &[("v", &v)]))
+                .w(px(560.))
+                .close_button(true)
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(tf(LANG, "update.current", &[("v", env!("CARGO_PKG_VERSION"))])))
+                        .child(
+                            div()
+                                .id("update-notes")
+                                .max_h(px(360.))
+                                .overflow_y_scroll()
+                                .child(gpui_kit::component::text::TextView::markdown("update-notes-md", notes.clone()).selectable(true)),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .w_full()
+                        .child(Button::new("update-later").ghost().label(t(LANG, "update.later")).on_click(move |_, window, cx| {
+                            later_ws.update(cx, |this, _| {
+                                this.settings.update_later = Some(later_v.clone());
+                                let _ = this.settings.save(&settings_dir());
+                            });
+                            window.close_dialog(cx);
+                        }))
+                        .child(Button::new("update-now").primary().label(t(LANG, "update.now")).on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            now_ws.update(cx, |this, cx| this.install_update(now_rel.clone(), window, cx));
+                        })),
+                )
+        });
     }
 
     /// Downloads the new Setup to a temp folder and runs it; ZeusCode then closes (asking first
@@ -2688,7 +2738,7 @@ impl Workspace {
                         .text_color(theme.yellow)
                         .hover(|s| s.opacity(0.85))
                         .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| this.install_update(rel.clone(), window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.show_update(rel.clone(), window, cx))),
                 )
             })
             // 🔌 how many local servers are listening; a click opens the list.
@@ -3045,4 +3095,9 @@ fn ctrl_wheel_zoom(view: WeakEntity<Workspace>) -> impl IntoElement {
     )
     .absolute()
     .inset_0()
+}
+
+/// `(0, 2, 3)` → `"0.2.3"`.
+fn version_text((a, b, c): (u32, u32, u32)) -> String {
+    format!("{a}.{b}.{c}")
 }
