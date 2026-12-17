@@ -33,12 +33,13 @@ impl AiMode {
     }
 
     /// Claude Code's own session mode: in Pistas its "plan" mode, which cannot edit files; in Directo
-    /// "acceptEdits" (files change without asking, checkpoints undo them; commands still ask).
+    /// "auto", like Claude Code's terminal: it runs what is safe without asking (edits, `git commit`,
+    /// tests) and asks only for risky things; where auto is off the client falls back to "acceptEdits".
     pub fn acp_mode(self) -> &'static str {
         match self {
             AiMode::Pistas => "plan",
             AiMode::Guiado => "default",
-            AiMode::Directo => "acceptEdits",
+            AiMode::Directo => "auto",
         }
     }
 }

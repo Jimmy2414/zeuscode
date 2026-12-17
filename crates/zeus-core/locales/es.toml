@@ -272,6 +272,8 @@
 "ai.stop" = "Detener"
 "ai.close" = "Cerrar"
 "ai.send" = "Enviar"
+"ai.waiting_title" = "⚠️ Claude está esperando tu permiso para seguir:"
+"ai.waiting_see" = "Ver detalle"
 "ai.act_thinking" = "Pensando…"
 "ai.act_writing" = "Escribiendo la respuesta…"
 "ai.act_needs_you" = "Esperando que respondas arriba…"

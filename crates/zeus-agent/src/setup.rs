@@ -5,16 +5,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const ADAPTER_PACKAGE: &str = "@zed-industries/claude-agent-acp@0.23.1";
+pub const ADAPTER_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp@0.118.1";
+
+/// The adapter's npm scope (`@zed-industries` up to 0.23; it moved to `@agentclientprotocol`, which
+/// also brought Claude Code's auto mode).
+const ADAPTER_SCOPE: &str = "@agentclientprotocol";
 
 /// `<local_app_data>\ZeusCode\tools\acp`
 pub fn tools_dir(local_app_data: &Path) -> PathBuf {
     local_app_data.join("ZeusCode").join("tools").join("acp")
 }
 
-/// `<tools>\node_modules\@zed-industries\claude-agent-acp\dist\index.js`
+/// `<tools>\node_modules\@agentclientprotocol\claude-agent-acp\dist\index.js`
 pub fn adapter_entry(tools: &Path) -> PathBuf {
-    tools.join("node_modules").join("@zed-industries").join("claude-agent-acp").join("dist").join("index.js")
+    tools.join("node_modules").join(ADAPTER_SCOPE).join("claude-agent-acp").join("dist").join("index.js")
 }
 
 pub fn adapter_installed(tools: &Path) -> bool {
@@ -138,7 +142,7 @@ pub fn is_outdated(v: (u32, u32, u32)) -> bool {
 /// `version` of the installed adapter's `package.json`.
 pub fn installed_adapter_version(tools: &Path) -> Option<String> {
     let text = std::fs::read_to_string(
-        tools.join("node_modules").join("@zed-industries").join("claude-agent-acp").join("package.json"),
+        tools.join("node_modules").join(ADAPTER_SCOPE).join("claude-agent-acp").join("package.json"),
     )
     .ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;

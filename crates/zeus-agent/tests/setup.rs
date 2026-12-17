@@ -11,8 +11,8 @@ fn tools_dir_is_under_zeuscode() {
 fn install_args_pin_version() {
     let tools = Path::new(r"C:\Juan Pérez\acp");
     let args = install_args(tools);
-    assert_eq!(args.last().unwrap(), &OsString::from("@zed-industries/claude-agent-acp@0.23.1"));
-    assert_eq!(ADAPTER_PACKAGE, "@zed-industries/claude-agent-acp@0.23.1");
+    assert_eq!(args.last().unwrap(), &OsString::from("@agentclientprotocol/claude-agent-acp@0.118.1"));
+    assert_eq!(ADAPTER_PACKAGE, "@agentclientprotocol/claude-agent-acp@0.118.1");
     let i = args.iter().position(|a| a == "--prefix").unwrap();
     assert_eq!(args[i + 1], OsString::from(tools));
 }
@@ -90,7 +90,7 @@ fn outdated_below_min() {
 }
 
 fn write_adapter_pkg(tools: &Path, version: &str) {
-    let d = tools.join("node_modules").join("@zed-industries").join("claude-agent-acp");
+    let d = tools.join("node_modules").join("@agentclientprotocol").join("claude-agent-acp");
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("package.json"), format!(r#"{{"name":"x","version":"{version}"}}"#)).unwrap();
 }
@@ -109,7 +109,7 @@ fn adapter_outdated_when_versions_differ() {
     assert!(!adapter_outdated(t.path()), "not installed is not outdated");
     write_adapter_pkg(t.path(), "0.20.0");
     assert!(adapter_outdated(t.path()));
-    write_adapter_pkg(t.path(), "0.23.1");
+    write_adapter_pkg(t.path(), "0.118.1");
     assert!(!adapter_outdated(t.path()));
 }
 

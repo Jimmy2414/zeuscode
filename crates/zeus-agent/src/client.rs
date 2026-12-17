@@ -357,10 +357,17 @@ async fn connect(
                         })?;
                     }
                     AgentCmd::SetMode(mode) => {
+                        // "auto" (Claude Code approves what is safe) is missing where the account or a
+                        // policy turns it off: then edits go without asking, commands still ask.
+                        let fallback = (mode == "auto").then(|| SetSessionModeRequest::new(session.id.clone(), "acceptEdits".to_string()));
                         let req = SetSessionModeRequest::new(session.id.clone(), mode);
                         let cx2 = cx.clone();
                         cx.spawn(async move {
-                            let _ = cx2.send_request(req).block_task().await;
+                            if cx2.send_request(req).block_task().await.is_err() {
+                                if let Some(f) = fallback {
+                                    let _ = cx2.send_request(f).block_task().await;
+                                }
+                            }
                             Ok(())
                         })?;
                     }

@@ -229,3 +229,39 @@ fn real_adapter_pistas_mode_does_not_write() {
     assert!(!cwd.join("suma.js").exists(), "Pistas must not create the file");
     assert!(!text.contains("return a + b"), "no solution code: {text}");
 }
+
+#[test]
+#[ignore = "uses the real adapter and the user's Claude subscription"]
+fn real_adapter_auto_mode_commits_without_asking() {
+    use zeus_agent::types::SessionStart;
+    let node = find_node().expect("node on PATH");
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).expect("LOCALAPPDATA");
+    let cwd = std::env::temp_dir().join(format!("zeus-agent-real-auto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cwd);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&cwd).output().expect("git");
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "zeus@example.invalid"]);
+    git(&["config", "user.name", "Zeus Test"]);
+    let (handle, rx) = AgentHandle::start(launch_command(&node, &tools_dir(&local), &cwd, find_claude().as_deref()), SessionStart::New).expect("start");
+    until(&rx, |ev| matches!(ev, AgentEvent::Ready));
+    handle.set_mode("auto"); // ⚡ Directo
+    handle.prompt(vec![PromptPart::Text("Creá hola.txt con el texto hola y hacé git add y git commit -m hola. Respondé en una línea.".into())]);
+    let mut asked = 0;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("event") {
+            AgentEvent::Permission { reply, .. } => {
+                asked += 1;
+                reply.answer(zeus_agent::types::PermissionAnswer::Cancelled);
+            }
+            AgentEvent::TurnEnded(_) => break,
+            AgentEvent::Died(d) => panic!("died {d}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    let log = String::from_utf8_lossy(&git(&["log", "--oneline"]).stdout).to_string();
+    assert_eq!(asked, 0, "auto mode asked for permission");
+    assert!(log.contains("hola"), "no commit: {log}");
+}

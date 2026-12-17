@@ -14,8 +14,8 @@ fn ids_round_trip_and_default() {
 fn pistas_uses_claude_plan_mode() {
     assert_eq!(AiMode::Pistas.acp_mode(), "plan");
     assert_eq!(AiMode::Guiado.acp_mode(), "default");
-    // ⚡ Directo edits without asking (Claude Code's acceptEdits); commands still ask.
-    assert_eq!(AiMode::Directo.acp_mode(), "acceptEdits");
+    // ⚡ Directo is Claude Code's auto mode: what is safe runs without asking.
+    assert_eq!(AiMode::Directo.acp_mode(), "auto");
 }
 
 #[test]

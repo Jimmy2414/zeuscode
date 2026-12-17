@@ -697,6 +697,63 @@ impl AssistantPanel {
         cx.emit(AssistantEvent::Send { text, attach, images: self.images.clone() });
     }
 
+    /// A permission waiting for you, pinned right above the box (the card itself may be far up the
+    /// chat): what Claude wants to run or edit, with ✓ Permitir and Rechazar.
+    fn render_waiting(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let card = self.chat().items.iter().rev().find_map(|i| match i {
+            Item::Permission(p) if p.state == PermState::Waiting => Some(p.clone()),
+            _ => None,
+        })?;
+        let tool = self.chat().items.iter().find_map(|i| match i {
+            Item::Tool { info, .. } if info.id == card.tool_id => Some(info.clone()),
+            _ => None,
+        });
+        let theme = cx.theme();
+        let what = match &tool {
+            Some(tl) if !tl.diffs.is_empty() => tf(LANG, "ai.perm.edit", &[("file", &tl.diffs[0].path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())]),
+            Some(tl) => {
+                let cmd = if tl.detail.is_empty() { tl.title.clone() } else { tl.detail.clone() };
+                cmd.lines().next().unwrap_or("").chars().take(90).collect()
+            }
+            None => t(LANG, "ai.perm.run"),
+        };
+        let dirty = tool.as_ref().is_some_and(|tl| tl.diffs.iter().any(|d| self.dirty_paths.contains(&d.path)));
+        let once = super::assistant_card::accept_option(&card.options);
+        let (id_a, id_r) = (card.tool_id.clone(), card.tool_id.clone());
+        let btn = |id: &'static str, label: String| div().id(id).px_3().py_1().rounded(px(6.)).border_1().text_sm().font_weight(FontWeight::SEMIBOLD).cursor_pointer().child(label);
+        Some(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.warning)
+                .bg(theme.warning.opacity(0.08))
+                .child(div().text_sm().text_color(theme.warning).font_weight(FontWeight::SEMIBOLD).child(t(LANG, "ai.waiting_title")))
+                .child(div().text_xs().font_family(theme.mono_font_family.clone()).text_color(theme.foreground).child(what))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .children(once.map(|once| {
+                            btn("ai-bar-accept", format!("✓ {}", t(LANG, "ai.accept")))
+                                .bg(theme.green.opacity(0.15))
+                                .border_color(theme.green.opacity(0.4))
+                                .text_color(theme.green)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AssistantEvent::Answer { tool_id: id_a.clone(), option_id: Some(once.clone()), save_first: dirty });
+                                }))
+                        }))
+                        .child(btn("ai-bar-reject", t(LANG, "ai.reject")).border_color(theme.border).text_color(theme.secondary_foreground).on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(AssistantEvent::Answer { tool_id: id_r.clone(), option_id: None, save_first: false });
+                        })))
+                        .child(btn("ai-bar-see", t(LANG, "ai.waiting_see")).border_color(theme.border).text_color(theme.muted_foreground).on_click(cx.listener(|this, _, _, cx| {
+                            this.scroll.scroll_to_bottom();
+                            cx.notify();
+                        }))),
+                ),
+        )
+    }
+
     /// Right above the box while Claude works: what it is doing, the time and the tokens, with a
     /// star that turns every second ("✻ Editando app/page.tsx… (1m 14s · ↑ 16.3k tokens)").
     fn render_working(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -710,6 +767,9 @@ impl AssistantPanel {
             _ => None,
         };
         let act = activity(&self.chat().items);
+        if act == Activity::NeedsYou {
+            return None; // the permission bar says it, with its buttons
+        }
         let what = match &act {
             Activity::Thinking => t(LANG, "ai.act_thinking"),
             Activity::Writing => t(LANG, "ai.act_writing"),
@@ -1168,6 +1228,7 @@ impl AssistantPanel {
             .border_color(theme.border)
             .children(popup)
             .children(chip.map(|c| h_flex().child(c)))
+            .children(self.render_waiting(cx))
             .children(self.render_working(cx))
             .children(self.render_queued(cx))
             .children(shots)
