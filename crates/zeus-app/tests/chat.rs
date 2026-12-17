@@ -611,3 +611,15 @@ fn reset_time_comes_from_the_limit_text() {
     assert_eq!(limit_reset("Claude usage limit reached. Your limit resets at 5pm (America/Buenos_Aires)."), Some("5pm (America/Buenos_Aires)".to_string()));
     assert_eq!(limit_reset("Something else"), None);
 }
+
+#[test]
+fn working_label_shows_time_and_tokens() {
+    use zeus_app::model::chat::working_detail;
+    assert_eq!(working_detail(5, None), "5s");
+    assert_eq!(working_detail(74, None), "1m 14s");
+    assert_eq!(working_detail(3725, None), "1h 2m");
+    assert_eq!(working_detail(74, Some(0)), "1m 14s");
+    assert_eq!(working_detail(74, Some(850)), "1m 14s · ↑ 850 tokens");
+    assert_eq!(working_detail(74, Some(16_300)), "1m 14s · ↑ 16.3k tokens");
+    assert_eq!(working_detail(74, Some(1_260_000)), "1m 14s · ↑ 1.3M tokens");
+}

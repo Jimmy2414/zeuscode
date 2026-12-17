@@ -32,11 +32,13 @@ impl AiMode {
         }
     }
 
-    /// Claude Code's own session mode: in Pistas its "plan" mode, which cannot edit files.
+    /// Claude Code's own session mode: in Pistas its "plan" mode, which cannot edit files; in Directo
+    /// "acceptEdits" (files change without asking, checkpoints undo them; commands still ask).
     pub fn acp_mode(self) -> &'static str {
         match self {
             AiMode::Pistas => "plan",
-            _ => "default",
+            AiMode::Guiado => "default",
+            AiMode::Directo => "acceptEdits",
         }
     }
 }

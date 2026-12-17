@@ -163,6 +163,10 @@ pub struct AssistantPanel {
     chats: HashMap<String, Chat>,
     /// The chat on screen.
     active: Option<String>,
+    /// Per chat: what was sent while Claude was working; it goes out when the turn ends.
+    queued: HashMap<String, Queued>,
+    /// Per chat working now: when the turn started and the context used then (for "↑ N tokens").
+    turns: HashMap<String, (std::time::Instant, Option<u64>)>,
     /// Shown while no chat is open (a folder without chats yet).
     blank: Chat,
     /// Unsent text of the chats not on screen.
@@ -220,9 +224,24 @@ impl AssistantPanel {
                 _ => {}
             }
         })];
+        // "Pensando… (1m 14s · ↑ 16.3k tokens)" moves every second while a chat works.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let alive = this.update(cx, |this, cx| {
+                if !this.turns.is_empty() {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         AssistantPanel {
             chats: HashMap::new(),
             active: None,
+            queued: HashMap::new(),
+            turns: HashMap::new(),
             blank: Chat::default(),
             drafts: HashMap::new(),
             title: String::new(),
@@ -618,11 +637,12 @@ impl AssistantPanel {
     /// Emits `Send`; the text stays in the box until the workspace has handed it to the agent
     /// (it then calls [`Self::clear_input`]), so it is never lost when Claude is not connected.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat().phase != Phase::Ready {
+        let busy = self.chat().phase == Phase::Busy;
+        if self.chat().phase != Phase::Ready && !busy {
             return;
         }
         let text = self.input.read(cx).value().trim().to_string();
-        if self.handle_model_command(&text, window, cx) {
+        if !busy && self.handle_model_command(&text, window, cx) {
             return;
         }
         // 🛡️ A key or token in the message: warn once; Enter again with the same text sends it.
@@ -640,7 +660,63 @@ impl AssistantPanel {
         }
         self.scroll.scroll_to_bottom();
         let attach = self.attach_on && self.attachment.is_some();
+        // Claude is working: the message waits and goes out when this turn ends (several join in one).
+        if busy {
+            if let Some(id) = self.active.clone() {
+                let q = self.queued.entry(id).or_default();
+                q.text = if q.text.is_empty() { text } else { format!("{}\n\n{text}", q.text) };
+                q.attach |= attach;
+                q.images.extend(self.images.drain(..));
+                self.input.update(cx, |s, cx| s.clean(window, cx));
+                cx.notify();
+            }
+            return;
+        }
         cx.emit(AssistantEvent::Send { text, attach, images: self.images.clone() });
+    }
+
+    /// "⏳ Se manda cuando Claude termine: …" above the box, with ✕ to drop it.
+    fn render_queued(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let id = self.active.clone()?;
+        let q = self.queued.get(&id)?;
+        let theme = cx.theme();
+        let preview: String = q.text.lines().next().unwrap_or("").chars().take(80).collect();
+        Some(
+            h_flex()
+                .gap_1()
+                .pl_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.secondary)
+                .text_xs()
+                .child(div().flex_1().text_color(theme.muted_foreground).child(tf(LANG, "ai.queued", &[("text", &preview)])))
+                .child(Button::new("ai-unqueue").xsmall().ghost().label("✕").on_click(cx.listener(move |this, _, _, cx| {
+                    this.queued.remove(&id);
+                    cx.notify();
+                }))),
+        )
+    }
+
+    /// Starts the clock of the chats that began working and stops the ones that finished. The
+    /// token count starts at the context used when the turn started (or at Claude's first report).
+    fn sync_turns(&mut self) {
+        let busy: Vec<String> = self.chats.iter().filter(|(_, c)| c.phase == Phase::Busy).map(|(id, _)| id.clone()).collect();
+        self.turns.retain(|id, _| busy.contains(id));
+        for id in busy {
+            let used = self.usage.get(&id).map(|u| u.0);
+            let turn = self.turns.entry(id).or_insert((std::time::Instant::now(), used));
+            if turn.1.is_none() {
+                turn.1 = used;
+            }
+        }
+    }
+
+    /// The message waiting for this chat's turn to end, taken out (the workspace sends it).
+    pub fn take_queued(&mut self, chat: &str, cx: &mut Context<Self>) -> Option<Queued> {
+        let q = self.queued.remove(chat);
+        cx.notify();
+        q
     }
 
     /// Empties the text box: called by the workspace once the message went to the agent.
@@ -667,7 +743,17 @@ impl AssistantPanel {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let phase = match self.chat().phase {
-            Phase::Busy => Some(t(LANG, "ai.thinking")),
+            Phase::Busy => Some(match self.active.as_ref().and_then(|id| self.turns.get(id).map(|turn| (id, turn))) {
+                Some((id, (since, start))) => {
+                    let now_used = self.usage.get(id).map(|u| u.0);
+                    let tokens = match (start, now_used) {
+                        (Some(a), Some(b)) => Some(b.saturating_sub(*a)),
+                        _ => None,
+                    };
+                    format!("{} ({})", t(LANG, "ai.thinking"), crate::model::chat::working_detail(since.elapsed().as_secs(), tokens))
+                }
+                None => t(LANG, "ai.thinking"),
+            }),
             Phase::Ready => Some(t(LANG, "ai.ready")),
             Phase::Connecting if self.chat().replaying() => Some(t(LANG, "chats.loading")),
             Phase::Connecting if self.setup == Setup::Chat => Some(t(LANG, "ai.connecting")),
@@ -1031,6 +1117,7 @@ impl AssistantPanel {
             .border_color(theme.border)
             .children(popup)
             .children(chip.map(|c| h_flex().child(c)))
+            .children(self.render_queued(cx))
             .children(shots)
             .child(
                 h_flex()
@@ -1198,6 +1285,7 @@ fn render_assistant(i: usize, text: &str, theme: &Theme) -> AnyElement {
 
 impl Render for AssistantPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_turns();
         let theme = cx.theme().clone();
         let root = v_flex()
             .key_context("Assistant")
@@ -1253,4 +1341,12 @@ impl Render for AssistantPanel {
         .children(self.render_worktree_bar(cx))
         .child(self.render_composer(window, cx))
     }
+}
+
+/// A message written while Claude was working.
+#[derive(Clone, Default)]
+pub struct Queued {
+    pub text: String,
+    pub attach: bool,
+    pub images: Vec<(String, Vec<u8>)>,
 }

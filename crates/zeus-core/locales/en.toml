@@ -271,6 +271,7 @@
 "ai.stop" = "Stop"
 "ai.close" = "Close"
 "ai.send" = "Send"
+"ai.queued" = "⏳ Goes out when Claude finishes: {text}"
 "ai.copy" = "Copy"
 "ai.thought" = "💭 thinking…"
 "ai.auto_allowed" = "allowed by your Claude settings"

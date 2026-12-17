@@ -486,3 +486,19 @@ impl Chat {
             .unwrap_or_default()
     }
 }
+
+/// What goes after "Pensando…" while Claude works: the time of this turn and the tokens it added
+/// to the context so far ("1m 14s · ↑ 16.3k tokens").
+pub fn working_detail(secs: u64, tokens: Option<u64>) -> String {
+    let time = match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m {}s", s / 60, s % 60),
+        s => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    };
+    match tokens.filter(|t| *t > 0) {
+        None => time,
+        Some(t) if t < 1000 => format!("{time} · ↑ {t} tokens"),
+        Some(t) if t < 1_000_000 => format!("{time} · ↑ {:.1}k tokens", t as f64 / 1000.0),
+        Some(t) => format!("{time} · ↑ {:.1}M tokens", t as f64 / 1_000_000.0),
+    }
+}

@@ -111,7 +111,7 @@ impl Workspace {
 
     pub(super) fn on_assistant_event(&mut self, ev: &AssistantEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            AssistantEvent::Send { text, attach, images } => self.assistant_send(text.clone(), *attach, images.clone(), window, cx),
+            AssistantEvent::Send { text, attach, images } => self.assistant_send(text.clone(), *attach, images.clone(), false, window, cx),
             AssistantEvent::Stop => self.assistant_stop(cx),
             // ✕ only hides the panel: the agent keeps working.
             AssistantEvent::Close => {
@@ -707,6 +707,13 @@ impl Workspace {
             }
             if turn_ended {
                 self.bug_answered(id, cx);
+                // What was written while Claude worked goes out now (only on the chat on screen).
+                if self.assistant_active_id.as_deref() == Some(id) {
+                    let chat = id.to_string();
+                    if let Some(q) = self.assistant.update(cx, |p, cx| p.take_queued(&chat, cx)) {
+                        self.assistant_send(q.text, q.attach, q.images, true, window, cx);
+                    }
+                }
             }
             if turn_ended && self.chat_copies.contains_key(id) {
                 self.refresh_copies(window, cx); // the bar's "N archivos cambiados"
@@ -831,7 +838,8 @@ impl Workspace {
 
     /// The user's message, plus the attached file or selection, goes to the agent. Only then is the
     /// text box emptied. With no agent the text stays, a notice says so and Reiniciar chat shows.
-    fn assistant_send(&mut self, text: String, attach: bool, images: Vec<(String, Vec<u8>)>, window: &mut Window, cx: &mut Context<Self>) {
+    /// `queued`: the message waited for the turn to end, so the text box (maybe being typed in) stays.
+    fn assistant_send(&mut self, text: String, attach: bool, images: Vec<(String, Vec<u8>)>, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_live().and_then(|l| l.handle.as_ref()).is_none() {
             self.assistant.update(cx, |p, cx| {
                 p.chat_mut().not_connected();
@@ -891,7 +899,9 @@ impl Workspace {
         }
         self.assistant.update(cx, |p, cx| {
             p.chat_mut().user_sent(&text);
-            p.clear_input(window, cx);
+            if !queued {
+                p.clear_input(window, cx);
+            }
             p.after_batch(cx);
         });
     }
