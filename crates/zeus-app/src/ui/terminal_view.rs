@@ -104,6 +104,8 @@ pub struct TerminalView {
     origin: Point<Pixels>,
     /// The left button is down and dragging extends the selection.
     selecting: bool,
+    /// With Ctrl held, the link under the mouse: (row on screen, columns), drawn underlined.
+    hover_link: Option<(usize, Range<usize>)>,
 }
 
 impl TerminalView {
@@ -130,6 +132,7 @@ impl TerminalView {
             palette: None,
             origin: Point::default(),
             selecting: false,
+            hover_link: None,
         }
     }
 
@@ -295,6 +298,17 @@ impl TerminalView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        // Ctrl+click on a link (the `http://localhost:3000` a dev server prints) opens it.
+        if ev.modifiers.control {
+            let (c, r) = self.cell_at(ev.position);
+            if let Some(row) = self.snapshot.rows.get(r) {
+                let text: String = row.iter().map(|cell| cell.ch).collect();
+                if let Some(url) = crate::model::links::url_at(&text, c) {
+                    cx.open_url(&url);
+                    return;
+                }
+            }
+        }
         if let Some(session) = &self.session {
             let (c, r) = self.cell_at(ev.position);
             let kind = match ev.click_count {
@@ -309,6 +323,20 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl held over a link: underline it, so it is clear that Ctrl+click opens it.
+        let link = if ev.modifiers.control && ev.pressed_button.is_none() {
+            let (c, r) = self.cell_at(ev.position);
+            self.snapshot.rows.get(r).and_then(|row| {
+                let text: String = row.iter().map(|cell| cell.ch).collect();
+                crate::model::links::link_at(&text, c).map(|(cols, _)| (r, cols))
+            })
+        } else {
+            None
+        };
+        if link != self.hover_link {
+            self.hover_link = link;
+            cx.notify();
+        }
         if !self.selecting || ev.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
             return;
@@ -403,6 +431,9 @@ impl Render for TerminalView {
                 for (c, cell) in row.iter_mut().enumerate() {
                     let at_cursor = show_cursor && focused && r == cx_row as usize && c == cx_col as usize;
                     let selected = self.snapshot.selected.iter().any(|(sr, cols)| *sr == r && cols.contains(&c));
+                    if self.hover_link.as_ref().is_some_and(|(lr, cols)| *lr == r && cols.contains(&c)) {
+                        cell.style.underline = true;
+                    }
                     if cell.style.inverse != (at_cursor != selected) {
                         std::mem::swap(&mut cell.style.fg, &mut cell.style.bg);
                     }
@@ -455,6 +486,7 @@ impl Render for TerminalView {
             .px_1()
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_wheel))
+            .when(self.hover_link.is_some(), |d| d.cursor_pointer())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))

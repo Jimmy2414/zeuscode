@@ -69,7 +69,7 @@ fn store_keeps_last_and_counts() {
     let shown = s.for_file(Path::new("C:\\p\\a.js"));
     assert_eq!(
         shown,
-        vec![(2, "// → v2 ×3".to_string(), Level::Log), (5, "// → ✖ mal".to_string(), Level::Error), (6, "// → ⚠ ojo".to_string(), Level::Warn)]
+        vec![(2, "🔹 v2 ×3".to_string(), Level::Log), (5, "❌ mal".to_string(), Level::Error), (6, "⚠️ ojo".to_string(), Level::Warn)]
     );
     // the same file written another way (case, slashes) matches
     assert_eq!(s.for_file(Path::new("c:/p/A.js")).len(), 3);
@@ -251,4 +251,25 @@ setTimeout(() => { write('AAEA'); delete require.cache[chunk]; require(chunk)();
     );
     let got: Vec<(String, u32)> = lines.iter().map(|l| (l.file.file_name().unwrap().to_string_lossy().into_owned(), l.line)).collect();
     assert_eq!(got, vec![("src.ts".to_string(), 1), ("src.ts".to_string(), 3)]);
+}
+
+#[test]
+fn hmr_module_evaluated_without_a_file_is_mapped() {
+    if !node() {
+        return;
+    }
+    let t = TempDir::new("hook eval");
+    // Turbopack HMR re-runs the edited module with eval: its frames have no file name, only a
+    // sourceURL (`chunk.js?id=…`), and the source map is registered under that URL.
+    let lines = run_hooked(
+        &t,
+        r#"const path = require('path'), url = require('url');
+const src = url.pathToFileURL(path.join(__dirname, 'app', 'page.tsx')).href;
+const chunk = url.pathToFileURL(path.join(__dirname, 'chunk.js')).href + '?id=%5Bproject%5D/app/page.tsx';
+const map = Buffer.from(JSON.stringify({ version: 3, sources: [src], names: [], mappings: ';;AAMA' })).toString('base64');
+eval('// one\n// two\nconsole.log("hmr");\n//# sourceURL=' + chunk + '\n//# sourceMappingURL=data:application/json;base64,' + map + '\n');
+"#,
+    );
+    let got: Vec<(String, u32, &str)> = lines.iter().map(|l| (l.file.file_name().unwrap().to_string_lossy().into_owned(), l.line, l.text.as_str())).collect();
+    assert_eq!(got, vec![("page.tsx".to_string(), 7, "hmr")]);
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::highlighter::{Diagnostic as EditorDiagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, TabSize};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position, TabSize, TextDecoration, TextDecorationCollection};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
@@ -322,7 +322,13 @@ pub struct Workspace {
     /// Leftover of trackpad pinches and precision-wheel zooms (less than a whole step).
     zoom_gesture: ZoomGesture,
     /// The output panel's scroll: it follows the newest line while the user is at the bottom.
-    output_scroll: ScrollHandle,
+    /// The Salida panel: a read-only editor, so its text can be selected and copied.
+    output_view: Entity<EditorState>,
+    /// What `output_view` shows now (it is refreshed only when the output changed).
+    output_shown: String,
+    /// With Ctrl held, the link under the mouse in the Salida (byte range), drawn underlined.
+    output_link: TextDecorationCollection,
+    output_link_at: Option<std::ops::Range<usize>>,
     /// 🔌 local servers listening on a port, read every few seconds.
     servers: Vec<crate::model::servers::Server>,
     /// Processes started by ZeusCode (from the usage sampler): their servers are marked as ours.
@@ -375,6 +381,11 @@ impl Workspace {
                 .tab_size(TabSize { tab_size: 2, hard_tabs: false })
                 .soft_wrap(false)
                 .placeholder(t(LANG, "app.no_sketch"))
+        });
+        let output_view = cx.new(|cx| {
+            let mut s = EditorState::new(window, cx).language("text".to_string()).line_number(false).soft_wrap(true);
+            s.set_readonly(true, cx);
+            s
         });
         let lsp = LspBridge::new(find_tools(&tool_dirs(), &board_data_dir()));
         let console = ConsoleShared::default();
@@ -464,7 +475,10 @@ impl Workspace {
             idle_loop: false,
             codex_found: false,
             zoom_gesture: ZoomGesture::default(),
-            output_scroll: ScrollHandle::new(),
+            output_link: output_view.update(cx, |s, cx| s.create_decorations_collection(Vec::new(), cx)),
+            output_view,
+            output_shown: String::new(),
+            output_link_at: None,
             servers: Vec::new(),
             our_pids: Vec::new(),
             update: None,
@@ -2362,7 +2376,43 @@ impl Workspace {
 
     // ---------- render ----------
 
-    fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Copies the output into the Salida editor when it changed. While the user has text selected it
+    /// waits (a new line would drop the selection); otherwise it follows the newest line.
+    fn sync_output_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.output.lock().unwrap().lines().collect::<Vec<_>>().join("\n");
+        if text == self.output_shown {
+            return;
+        }
+        let selecting = !self.output_view.read(cx).selected_range().is_empty();
+        if selecting {
+            return;
+        }
+        let last = text.lines().count().saturating_sub(1) as u32;
+        self.output_view.update(cx, |s, cx| {
+            s.set_value(text.clone(), window, cx);
+            s.set_cursor_position(Position { line: last, character: 0 }, window, cx);
+        });
+        self.output_link.clear(cx);
+        self.output_link_at = None;
+        self.output_shown = text;
+    }
+
+    /// The link under `pos` in the Salida: its byte range in the text and its URL.
+    fn output_link_under(view: &Entity<EditorState>, pos: Point<Pixels>, cx: &App) -> Option<(std::ops::Range<usize>, String)> {
+        let state = view.read(cx);
+        let (offset, _) = state.index_for_mouse_position(pos);
+        let text = state.text().to_string();
+        let offset = offset.min(text.len());
+        let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = text[offset..].find('\n').map_or(text.len(), |i| offset + i);
+        let line = &text[line_start..line_end];
+        let col = text[line_start..offset].chars().count();
+        let (cols, url) = crate::model::links::link_at(line, col)?;
+        let byte = |c: usize| line.char_indices().nth(c).map_or(line.len(), |(i, _)| i);
+        Some((line_start + byte(cols.start)..line_start + byte(cols.end), url))
+    }
+
+    fn render_output(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.output_kind {
             OutputKind::Serial if self.output_child.is_some() => format!("{} · {} baud", t(LANG, "serial.title"), self.baud),
             _ => t(LANG, "output.title"),
@@ -2429,22 +2479,54 @@ impl Workspace {
         } else if self.bottom == BottomTab::Debug {
             self.render_debug(cx)
         } else {
-            let lines: Vec<String> = self.output.lock().unwrap().lines().map(str::to_string).collect();
-            // Follow the newest line while the user is at the bottom (scrolling up to read stops it).
-            let from_bottom = f32::from(self.output_scroll.max_offset().y) + f32::from(self.output_scroll.offset().y);
-            if from_bottom < 24. {
-                self.output_scroll.scroll_to_bottom();
-            }
+            self.sync_output_view(window, cx);
+            let view = self.output_view.clone();
             div()
                 .id("output-lines")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.output_scroll)
                 .px_2()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(cx.theme().mono_font_size)
-                .children(lines.into_iter().map(|l| div().child(l)))
+                // Ctrl+click on a link (the `http://localhost:3000` of `npm run dev`) opens it.
+                .capture_any_mouse_down({
+                    let view = view.clone();
+                    cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
+                        if ev.button != MouseButton::Left || !ev.modifiers.control {
+                            return;
+                        }
+                        if let Some((_, url)) = Self::output_link_under(&view, ev.position, cx) {
+                            cx.open_url(&url);
+                            cx.stop_propagation();
+                        }
+                    })
+                })
+                // Ctrl held over a link: underline it, so it is clear that Ctrl+click opens it.
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    let at = (ev.modifiers.control && ev.pressed_button.is_none())
+                        .then(|| Self::output_link_under(&view, ev.position, cx))
+                        .flatten()
+                        .map(|(range, _)| range);
+                    if at == this.output_link_at {
+                        return;
+                    }
+                    let style = HighlightStyle {
+                        color: Some(cx.theme().blue),
+                        underline: Some(UnderlineStyle { thickness: px(1.), color: Some(cx.theme().blue), wavy: false }),
+                        ..Default::default()
+                    };
+                    match &at {
+                        Some(r) => this.output_link.set(vec![TextDecoration::new(r.clone(), style)], cx),
+                        None => this.output_link.clear(cx),
+                    }
+                    this.output_link_at = at;
+                }))
+                .child(
+                    Editor::new(&self.output_view)
+                        .bordered(false)
+                        .p_0()
+                        .h(relative(1.))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size),
+                )
                 .into_any_element()
         };
         v_flex().size_full().bg(theme.background).border_t_1().border_color(theme.border).child(header).child(body)
@@ -2836,7 +2918,7 @@ impl Render for Workspace {
                     resizable_panel()
                         .size(px(self.settings.bottom_height.unwrap_or(240.).max(120.)))
                         .size_range(px(120.)..Pixels::MAX)
-                        .child(self.render_output(cx)),
+                        .child(self.render_output(window, cx)),
                 )
                 .into_any_element()
         } else {

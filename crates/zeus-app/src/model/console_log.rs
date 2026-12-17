@@ -167,13 +167,14 @@ impl LogStore {
         lines
             .iter()
             .map(|(n, (l, count))| {
+                // A colored mark first: the inlay text is muted like a comment, so `// →` read as one.
                 let mark = match l.level {
-                    Level::Error => "✖ ",
-                    Level::Warn => "⚠ ",
-                    _ => "",
+                    Level::Error => "❌",
+                    Level::Warn => "⚠️",
+                    _ => "🔹",
                 };
                 let times = if *count > 1 { format!(" ×{count}") } else { String::new() };
-                (*n, format!("// → {mark}{}{times}", l.text), l.level)
+                (*n, format!("{mark} {}{times}", l.text), l.level)
             })
             .collect()
     }

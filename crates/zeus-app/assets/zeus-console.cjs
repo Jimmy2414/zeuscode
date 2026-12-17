@@ -82,6 +82,20 @@ if (out && !globalThis.__zeusConsole) {
     }
     for (const site of sites) {
       let file = site.getFileName && site.getFileName();
+      if (!file && site.getScriptNameOrSourceURL) {
+        // Code run by eval (Turbopack HMR re-runs an edited module this way) has no file, only a
+        // sourceURL like `chunk.js?id=[project]/app/page.tsx`, and node keeps its source map under
+        // that exact URL. Without a map the URL points at nothing real: skip the frame.
+        const url = site.getScriptNameOrSourceURL();
+        if (!url || /[\\/]node_modules[\\/]/.test(url)) continue;
+        let sm = null;
+        try { sm = (Module.findSourceMap && Module.findSourceMap(url)) || null; } catch (_) { sm = null; }
+        const e = sm && sm.findEntry(site.getLineNumber() - 1, site.getColumnNumber() - 1);
+        if (e && e.originalSource && !skip(e.originalSource)) {
+          return { file: e.originalSource, line: e.originalLine + 1 };
+        }
+        continue;
+      }
       if (file && file.startsWith('file://')) {
         try { file = fileURLToPath(file); } catch (_) {}
       }
