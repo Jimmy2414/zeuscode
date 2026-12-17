@@ -623,3 +623,25 @@ fn working_label_shows_time_and_tokens() {
     assert_eq!(working_detail(74, Some(16_300)), "1m 14s · ↑ 16.3k tokens");
     assert_eq!(working_detail(74, Some(1_260_000)), "1m 14s · ↑ 1.3M tokens");
 }
+
+#[test]
+fn activity_says_what_claude_is_doing_now() {
+    let mut items = vec![Item::User("hola".into())];
+    assert_eq!(activity(&items), Activity::Thinking);
+    items.push(Item::Thought("veamos".into()));
+    assert_eq!(activity(&items), Activity::Thinking);
+    let mut t = tool("t1", ToolKind::Edit, ToolStatus::InProgress);
+    t.title = "Edit app/page.tsx".into();
+    items.push(Item::Tool { info: t.clone(), auto_allowed: false, open: false });
+    assert_eq!(activity(&items), Activity::Tool("Edit app/page.tsx".into()));
+    // A finished tool: Claude is back to thinking.
+    t.status = ToolStatus::Completed;
+    items[2] = Item::Tool { info: t, auto_allowed: false, open: false };
+    assert_eq!(activity(&items), Activity::Thinking);
+    items.push(Item::Assistant("Listo, cambié".into()));
+    assert_eq!(activity(&items), Activity::Writing);
+    // A card waiting for you wins over everything.
+    items.push(Item::Permission(PermCard { tool_id: "t2".into(), options: Vec::new(), state: PermState::Waiting }));
+    items.push(Item::Thought("…".into()));
+    assert_eq!(activity(&items), Activity::NeedsYou);
+}

@@ -37,3 +37,21 @@ fn namespace_is_split_off() {
     assert_eq!(split_namespace("skill:backend-development:api-design"), ("skill:backend-development:", "api-design"));
     assert_eq!(split_namespace("review"), ("", "review"));
 }
+
+#[test]
+fn unknown_command_is_caught_before_sending() {
+    use zeus_app::ui::assistant::unknown_slash;
+    // Not offered by Claude Code here (like /mcp, a terminal-only command): caught.
+    assert_eq!(unknown_slash(&cmds(), "/mcp"), Some("mcp".to_string()));
+    assert_eq!(unknown_slash(&cmds(), "/MCP list"), Some("MCP".to_string()));
+    // Known ones, with or without arguments, and ZeusCode's own /model go through.
+    assert_eq!(unknown_slash(&cmds(), "/review"), None);
+    assert_eq!(unknown_slash(&cmds(), "/compact keep the plan"), None);
+    assert_eq!(unknown_slash(&cmds(), "/model sonnet"), None);
+    // Plain text, or a path that starts with "/", is a normal message.
+    assert_eq!(unknown_slash(&cmds(), "arreglá esto"), None);
+    assert_eq!(unknown_slash(&cmds(), "/src/app.ts falla"), None);
+    assert_eq!(unknown_slash(&cmds(), "/"), None);
+    // Before Claude sent its list nothing is judged.
+    assert_eq!(unknown_slash(&[], "/mcp"), None);
+}

@@ -502,3 +502,27 @@ pub fn working_detail(secs: u64, tokens: Option<u64>) -> String {
         Some(t) => format!("{time} · ↑ {:.1}M tokens", t as f64 / 1_000_000.0),
     }
 }
+
+/// What Claude is doing right now, for the line above the text box while it works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Thinking,
+    /// The title of the tool running now ("Edit app/page.tsx", "`npm install`").
+    Tool(String),
+    Writing,
+    /// A permission card is waiting for an answer.
+    NeedsYou,
+}
+
+/// From the conversation of the current turn (after the last message of the user).
+pub fn activity(items: &[Item]) -> Activity {
+    let turn = items.iter().rposition(|i| matches!(i, Item::User(_))).map_or(items, |u| &items[u + 1..]);
+    if turn.iter().any(|i| matches!(i, Item::Permission(p) if p.state == PermState::Waiting)) {
+        return Activity::NeedsYou;
+    }
+    match turn.last() {
+        Some(Item::Tool { info, .. }) if matches!(info.status, ToolStatus::Pending | ToolStatus::InProgress) => Activity::Tool(info.title.clone()),
+        Some(Item::Assistant(_)) => Activity::Writing,
+        _ => Activity::Thinking,
+    }
+}

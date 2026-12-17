@@ -27,7 +27,7 @@ const SLASH_LONG_DESC: usize = 48;
 /// Key context put around the text box while the `/` list is open, so its keys win over the box's.
 const SLASH_CONTEXT: &str = "AiSlash";
 
-actions!(assistant, [SlashUp, SlashDown, SlashAccept, SlashClose]);
+actions!(assistant, [SlashUp, SlashDown, SlashAccept, SlashRun, SlashClose]);
 
 /// Up/Down/Enter/Tab/Esc drive the `/` list while it is open (they beat the text box's own keys).
 pub fn bind_keys(cx: &mut App) {
@@ -35,7 +35,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", SlashUp, ctx),
         KeyBinding::new("down", SlashDown, ctx),
-        KeyBinding::new("enter", SlashAccept, ctx),
+        // Enter runs the highlighted command (like Claude Code); Tab only completes it, to add text.
+        KeyBinding::new("enter", SlashRun, ctx),
         KeyBinding::new("tab", SlashAccept, ctx),
         KeyBinding::new("escape", SlashClose, ctx),
     ]);
@@ -50,6 +51,22 @@ pub fn slash_filter(commands: &[SlashCommand], typed: &str) -> Vec<usize> {
     }
     let rest = rest.to_lowercase();
     commands.iter().enumerate().filter(|(_, c)| c.name.to_lowercase().starts_with(&rest)).map(|(i, _)| i).collect()
+}
+
+/// The `/command` of a message when Claude Code does not offer it in this chat (terminal-only ones
+/// like `/mcp` or `/config` never arrive through ACP): it would be sent and nothing would happen.
+/// `None` for known commands, ZeusCode's own `/model`, plain text, paths like `/src/x`, or before
+/// the list arrived.
+pub fn unknown_slash(commands: &[SlashCommand], text: &str) -> Option<String> {
+    if commands.is_empty() {
+        return None;
+    }
+    let name = text.strip_prefix('/')?.split_whitespace().next()?;
+    if name.contains('/') || name.eq_ignore_ascii_case("model") {
+        return None;
+    }
+    let known = commands.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+    (!known).then(|| name.to_string())
 }
 
 /// `"skill:backend-development:api-design"` → (`"skill:backend-development:"`, `"api-design"`).
@@ -655,6 +672,11 @@ impl AssistantPanel {
             }
         }
         self.secret_ok = None;
+        if let Some(name) = unknown_slash(&self.chat().commands, &text) {
+            self.chat_mut().items.push(Item::Notice("ai.slash_unknown", name, None));
+            self.after_batch(cx);
+            return;
+        }
         if text.is_empty() && self.images.is_empty() {
             return;
         }
@@ -673,6 +695,41 @@ impl AssistantPanel {
             return;
         }
         cx.emit(AssistantEvent::Send { text, attach, images: self.images.clone() });
+    }
+
+    /// Right above the box while Claude works: what it is doing, the time and the tokens, with a
+    /// star that turns every second ("✻ Editando app/page.tsx… (1m 14s · ↑ 16.3k tokens)").
+    fn render_working(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use crate::model::chat::{activity, working_detail, Activity};
+        let id = self.active.as_ref()?;
+        let (since, start) = self.turns.get(id)?;
+        let theme = cx.theme();
+        let secs = since.elapsed().as_secs();
+        let tokens = match (start, self.usage.get(id).map(|u| u.0)) {
+            (Some(a), Some(b)) => Some(b.saturating_sub(*a)),
+            _ => None,
+        };
+        let act = activity(&self.chat().items);
+        let what = match &act {
+            Activity::Thinking => t(LANG, "ai.act_thinking"),
+            Activity::Writing => t(LANG, "ai.act_writing"),
+            Activity::NeedsYou => t(LANG, "ai.act_needs_you"),
+            Activity::Tool(title) => {
+                let short: String = title.lines().next().unwrap_or("").chars().take(60).collect();
+                tf(LANG, "ai.act_tool", &[("msg", &short)])
+            }
+        };
+        let star = ["✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳"][(secs % 8) as usize];
+        let color = if act == Activity::NeedsYou { theme.warning } else { theme.yellow };
+        Some(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .text_sm()
+                .child(div().text_color(color).font_weight(FontWeight::BOLD).child(star))
+                .child(div().text_color(color).child(what))
+                .child(div().text_color(theme.muted_foreground).child(format!("({})", working_detail(secs, tokens)))),
+        )
     }
 
     /// "⏳ Se manda cuando Claude termine: …" above the box, with ✕ to drop it.
@@ -743,17 +800,7 @@ impl AssistantPanel {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let phase = match self.chat().phase {
-            Phase::Busy => Some(match self.active.as_ref().and_then(|id| self.turns.get(id).map(|turn| (id, turn))) {
-                Some((id, (since, start))) => {
-                    let now_used = self.usage.get(id).map(|u| u.0);
-                    let tokens = match (start, now_used) {
-                        (Some(a), Some(b)) => Some(b.saturating_sub(*a)),
-                        _ => None,
-                    };
-                    format!("{} ({})", t(LANG, "ai.thinking"), crate::model::chat::working_detail(since.elapsed().as_secs(), tokens))
-                }
-                None => t(LANG, "ai.thinking"),
-            }),
+            Phase::Busy => Some(t(LANG, "ai.thinking")),
             Phase::Ready => Some(t(LANG, "ai.ready")),
             Phase::Connecting if self.chat().replaying() => Some(t(LANG, "chats.loading")),
             Phase::Connecting if self.setup == Setup::Chat => Some(t(LANG, "ai.connecting")),
@@ -1078,6 +1125,10 @@ impl AssistantPanel {
                     .on_action(cx.listener(|this, _: &SlashUp, _, cx| this.slash_move(false, cx)))
                     .on_action(cx.listener(|this, _: &SlashDown, _, cx| this.slash_move(true, cx)))
                     .on_action(cx.listener(|this, _: &SlashAccept, window, cx| this.slash_accept(this.slash_sel, window, cx)))
+                    .on_action(cx.listener(|this, _: &SlashRun, window, cx| {
+                        this.slash_accept(this.slash_sel, window, cx);
+                        this.send(window, cx);
+                    }))
                     .on_action(cx.listener(|this, _: &SlashClose, _, cx| {
                         this.slash_closed = true;
                         cx.notify();
@@ -1117,6 +1168,7 @@ impl AssistantPanel {
             .border_color(theme.border)
             .children(popup)
             .children(chip.map(|c| h_flex().child(c)))
+            .children(self.render_working(cx))
             .children(self.render_queued(cx))
             .children(shots)
             .child(
