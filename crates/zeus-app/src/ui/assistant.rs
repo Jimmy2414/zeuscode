@@ -130,6 +130,8 @@ pub enum AssistantEvent {
     /// The user sent `text`; `attach` says whether the attachment chip was still on; `images` are
     /// the pasted screenshots (MIME type, bytes).
     Send { text: String, attach: bool, images: Vec<(String, Vec<u8>)> },
+    /// Sent while Claude works: into the running turn.
+    Steer { text: String, attach: bool, images: Vec<(String, Vec<u8>)> },
     Stop,
     Close,
     /// Answer to a permission card. `option_id: None` means Rechazar (the workspace picks the reject option).
@@ -182,6 +184,8 @@ pub struct AssistantPanel {
     active: Option<String>,
     /// Per chat: what was sent while Claude was working; it goes out when the turn ends.
     queued: HashMap<String, Queued>,
+    /// Per chat: messages sent into the running turn, waiting for Claude Code to say it took them.
+    steering: HashMap<String, std::collections::VecDeque<Queued>>,
     /// Per chat working now: when the turn started and the context used then (for "↑ N tokens").
     turns: HashMap<String, (std::time::Instant, Option<u64>)>,
     /// Shown while no chat is open (a folder without chats yet).
@@ -258,6 +262,7 @@ impl AssistantPanel {
             chats: HashMap::new(),
             active: None,
             queued: HashMap::new(),
+            steering: HashMap::new(),
             turns: HashMap::new(),
             blank: Chat::default(),
             drafts: HashMap::new(),
@@ -682,14 +687,14 @@ impl AssistantPanel {
         }
         self.scroll.scroll_to_bottom();
         let attach = self.attach_on && self.attachment.is_some();
-        // Claude is working: the message waits and goes out when this turn ends (several join in one).
+        // Claude is working: the message joins the running turn, as in Claude Code's terminal. If the
+        // agent cannot take it, it waits for the turn to end (see `steered`).
         if busy {
             if let Some(id) = self.active.clone() {
-                let q = self.queued.entry(id).or_default();
-                q.text = if q.text.is_empty() { text } else { format!("{}\n\n{text}", q.text) };
-                q.attach |= attach;
-                q.images.extend(self.images.drain(..));
+                let q = Queued { text: text.clone(), attach, images: self.images.drain(..).collect() };
+                self.steering.entry(id).or_default().push_back(q.clone());
                 self.input.update(cx, |s, cx| s.clean(window, cx));
+                cx.emit(AssistantEvent::Steer { text: q.text, attach: q.attach, images: q.images });
                 cx.notify();
             }
             return;
@@ -793,8 +798,19 @@ impl AssistantPanel {
     }
 
     /// "⏳ Se manda cuando Claude termine: …" above the box, with ✕ to drop it.
-    fn render_queued(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_queued(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.active.clone()?;
+        if let Some(q) = self.steering.get(&id).and_then(|v| v.back()) {
+            let preview: String = q.text.lines().next().unwrap_or("").chars().take(80).collect();
+            return Some(
+                h_flex()
+                    .px_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tf(LANG, "ai.steering", &[("text", &preview)]))
+                    .into_any_element(),
+            );
+        }
         let q = self.queued.get(&id)?;
         let theme = cx.theme();
         let preview: String = q.text.lines().next().unwrap_or("").chars().take(80).collect();
@@ -811,7 +827,8 @@ impl AssistantPanel {
                 .child(Button::new("ai-unqueue").xsmall().ghost().label("✕").on_click(cx.listener(move |this, _, _, cx| {
                     this.queued.remove(&id);
                     cx.notify();
-                }))),
+                })))
+                .into_any_element(),
         )
     }
 
@@ -827,6 +844,23 @@ impl AssistantPanel {
                 turn.1 = used;
             }
         }
+    }
+
+    /// Claude Code's answer to the oldest message sent into the turn: taken, it shows as your bubble;
+    /// refused, it joins the ones that go out when the turn ends.
+    pub fn steered(&mut self, chat: &str, ok: bool, cx: &mut Context<Self>) {
+        let Some(q) = self.steering.get_mut(chat).and_then(|v| v.pop_front()) else { return };
+        if ok {
+            let c = self.chat_by_id_mut(chat);
+            c.items.push(Item::User(q.text));
+            c.phase = Phase::Busy;
+        } else {
+            let w = self.queued.entry(chat.to_string()).or_default();
+            w.text = if w.text.is_empty() { q.text } else { format!("{}\n\n{}", w.text, q.text) };
+            w.attach |= q.attach;
+            w.images.extend(q.images);
+        }
+        cx.notify();
     }
 
     /// The message waiting for this chat's turn to end, taken out (the workspace sends it).

@@ -39,6 +39,38 @@ use crate::types::{
 use crate::types::{ModelChoice, SessionStart, SlashCommand};
 use agent_client_protocol::v1::schema::{SessionConfigKind, SessionConfigOption, SessionConfigSelectOptions, SetSessionConfigOptionRequest};
 
+/// The Claude Code adapter's request to add a message to the running turn.
+const STEER_METHOD: &str = "_session/steering";
+
+/// One `session/prompt` until its turn ends, counted in `turns` (Shutdown waits for them).
+async fn run_turn(
+    cx: ConnectionTo<Agent>,
+    events: Sender<AgentEvent>,
+    turns: Arc<watch::Sender<usize>>,
+    req: PromptRequest,
+) -> Result<(), agent_client_protocol::Error> {
+    turns.send_modify(|n| *n += 1);
+    let result = cx.send_request(req).block_task().await;
+    turns.send_modify(|n| *n = n.saturating_sub(1));
+    match result {
+        Ok(resp) => {
+            let _ = events.send(AgentEvent::TurnEnded(map_stop(resp.stop_reason)));
+        }
+        // The agent is gone: `Died` follows, the turn ends there.
+        Err(e) if agent_gone(&e) => {}
+        Err(e) if e.code == ErrorCode::AUTH_REQUIRED => {
+            // TurnEnded first: the UI's state must end in NeedsLogin. Cancelled,
+            // so the chat adds no error notice on top of the login screen.
+            let _ = events.send(AgentEvent::TurnEnded(StopReason::Cancelled));
+            let _ = events.send(AgentEvent::NeedsLogin);
+        }
+        Err(e) => {
+            let _ = events.send(AgentEvent::TurnEnded(StopReason::Other(error_text(&e))));
+        }
+    }
+    Ok(())
+}
+
 /// The "model" session option as `Models` (None when the agent has no such option).
 fn models_event(opts: &[SessionConfigOption]) -> Option<AgentEvent> {
     let o = opts.iter().find(|o| o.id.0.as_ref() == "model")?;
@@ -58,6 +90,8 @@ fn models_event(opts: &[SessionConfigOption]) -> Option<AgentEvent> {
 #[derive(Debug)]
 pub(crate) enum AgentCmd {
     Prompt(Vec<PromptPart>),
+    /// A message for the turn that is running (`_session/steering`); with no turn, a normal prompt.
+    Steer(Vec<PromptPart>),
     SetModel(String),
     SetMode(String),
     Cancel,
@@ -331,26 +365,36 @@ async fn connect(
                 match cmd {
                     AgentCmd::Prompt(parts) => {
                         let req = PromptRequest::new(session.id.clone(), prompt_blocks(&parts, session.embedded_ok));
-                        let (cx2, events, turns) = (cx.clone(), events.clone(), turns.clone());
-                        turns.send_modify(|n| *n += 1);
                         // Spawned so Cancel and permissions are served while the turn runs.
+                        cx.spawn(run_turn(cx.clone(), events.clone(), turns.clone(), req))?;
+                    }
+                    AgentCmd::Steer(parts) => {
+                        let blocks = prompt_blocks(&parts, session.embedded_ok);
+                        let params = serde_json::json!({
+                            "sessionId": session.id.0.as_ref(),
+                            "prompt": blocks,
+                            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+                        });
+                        let sid = session.id.clone();
+                        let (cx2, events, turns) = (cx.clone(), events.clone(), turns.clone());
                         cx.spawn(async move {
-                            let result = cx2.send_request(req).block_task().await;
-                            turns.send_modify(|n| *n = n.saturating_sub(1));
-                            match result {
-                                Ok(resp) => {
-                                    let _ = events.send(AgentEvent::TurnEnded(map_stop(resp.stop_reason)));
+                            let outcome = match agent_client_protocol::UntypedMessage::new(STEER_METHOD, params) {
+                                Ok(msg) => cx2.send_request(msg).block_task().await.ok(),
+                                Err(_) => None,
+                            };
+                            match outcome.as_ref().and_then(|v| v["outcome"].as_str()) {
+                                // Claude Code took it into the running turn.
+                                Some("injected") => {
+                                    let _ = events.send(AgentEvent::Steered(true));
                                 }
-                                // The agent is gone: `Died` follows, the turn ends there.
-                                Err(e) if agent_gone(&e) => {}
-                                Err(e) if e.code == ErrorCode::AUTH_REQUIRED => {
-                                    // TurnEnded first: the UI's state must end in NeedsLogin. Cancelled,
-                                    // so the chat adds no error notice on top of the login screen.
-                                    let _ = events.send(AgentEvent::TurnEnded(StopReason::Cancelled));
-                                    let _ = events.send(AgentEvent::NeedsLogin);
+                                // The turn had just ended: it goes as a new one.
+                                Some("promptRequired") => {
+                                    let _ = events.send(AgentEvent::Steered(true));
+                                    run_turn(cx2, events, turns, PromptRequest::new(sid, blocks)).await?;
                                 }
-                                Err(e) => {
-                                    let _ = events.send(AgentEvent::TurnEnded(StopReason::Other(error_text(&e))));
+                                // An adapter without steering (or an error): the UI waits for the turn to end.
+                                _ => {
+                                    let _ = events.send(AgentEvent::Steered(false));
                                 }
                             }
                             Ok(())

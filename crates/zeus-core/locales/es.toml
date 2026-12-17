@@ -272,6 +272,7 @@
 "ai.stop" = "Detener"
 "ai.close" = "Cerrar"
 "ai.send" = "Enviar"
+"ai.steering" = "↪ Pasándole a Claude: {text}"
 "ai.waiting_title" = "⚠️ Claude está esperando tu permiso para seguir:"
 "ai.waiting_see" = "Ver detalle"
 "ai.act_thinking" = "Pensando…"

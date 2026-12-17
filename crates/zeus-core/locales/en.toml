@@ -271,6 +271,7 @@
 "ai.stop" = "Stop"
 "ai.close" = "Close"
 "ai.send" = "Send"
+"ai.steering" = "↪ Passing to Claude: {text}"
 "ai.waiting_title" = "⚠️ Claude is waiting for your permission to continue:"
 "ai.waiting_see" = "See details"
 "ai.act_thinking" = "Thinking…"

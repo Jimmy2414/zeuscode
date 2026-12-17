@@ -275,7 +275,7 @@ impl Chat {
         let mut out = Applied::default();
         match ev {
             AgentEvent::Ready => self.phase = Phase::Ready,
-            AgentEvent::SessionStarted(_) | AgentEvent::Models { .. } | AgentEvent::Usage { .. } => {}
+            AgentEvent::SessionStarted(_) | AgentEvent::Models { .. } | AgentEvent::Usage { .. } | AgentEvent::Steered(_) => {}
             AgentEvent::LoadFailed(why) => self.load_failed(&why),
             AgentEvent::UserText(t) => {
                 // Outside a replay the bubble was already added by `user_sent`.

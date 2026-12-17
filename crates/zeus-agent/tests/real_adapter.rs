@@ -265,3 +265,44 @@ fn real_adapter_auto_mode_commits_without_asking() {
     assert_eq!(asked, 0, "auto mode asked for permission");
     assert!(log.contains("hola"), "no commit: {log}");
 }
+
+#[test]
+#[ignore = "uses the real adapter and the user's Claude subscription"]
+fn real_adapter_steers_the_running_turn() {
+    use zeus_agent::types::SessionStart;
+    let node = find_node().expect("node on PATH");
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).expect("LOCALAPPDATA");
+    let cwd = std::env::temp_dir().join(format!("zeus-agent-real-steer-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).unwrap();
+    let (handle, rx) = AgentHandle::start(launch_command(&node, &tools_dir(&local), &cwd, find_claude().as_deref()), SessionStart::New).expect("start");
+    until(&rx, |ev| matches!(ev, AgentEvent::Ready));
+    handle.set_mode("auto");
+    handle.prompt(vec![PromptPart::Text("Corré con Bash `sleep 8 && echo uno`, y después respondé en una línea.".into())]);
+    let (mut steered, mut text, mut turns) = (None, String::new(), 0);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("event") {
+            // While the command runs, a second message joins the turn.
+            AgentEvent::ToolCall(_) if steered.is_none() => {
+                steered = Some(None);
+                handle.steer(vec![PromptPart::Text("Agregado: terminá tu respuesta con la palabra BANANA.".into())]);
+            }
+            AgentEvent::Steered(ok) => steered = Some(Some(ok)),
+            AgentEvent::Text(t) => text.push_str(&t),
+            AgentEvent::Permission { reply, .. } => reply.answer(zeus_agent::types::PermissionAnswer::Cancelled),
+            AgentEvent::TurnEnded(_) => {
+                turns += 1;
+                if text.contains("BANANA") || turns >= 2 {
+                    break;
+                }
+            }
+            AgentEvent::Died(d) => panic!("died {d}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    println!("steered={steered:?} turns={turns} text={text}");
+    assert_eq!(steered, Some(Some(true)));
+    assert!(text.contains("BANANA"), "{text}");
+    assert_eq!(turns, 1, "it joined the turn instead of starting another");
+}

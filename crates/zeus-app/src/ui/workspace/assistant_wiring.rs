@@ -112,6 +112,7 @@ impl Workspace {
     pub(super) fn on_assistant_event(&mut self, ev: &AssistantEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             AssistantEvent::Send { text, attach, images } => self.assistant_send(text.clone(), *attach, images.clone(), false, window, cx),
+            AssistantEvent::Steer { text, attach, images } => self.assistant_steer(text.clone(), *attach, images.clone(), window, cx),
             AssistantEvent::Stop => self.assistant_stop(cx),
             // ✕ only hides the panel: the agent keeps working.
             AssistantEvent::Close => {
@@ -657,6 +658,7 @@ impl Workspace {
             let mut became_ready = false;
             let mut asked: Vec<String> = Vec::new();
             let turn_ended = batch.iter().any(|e| matches!(e, AgentEvent::TurnEnded(_)));
+            let steer_refused = batch.iter().any(|e| matches!(e, AgentEvent::Steered(false)));
             let (before, after, hint) = self.assistant.update(cx, |p, cx| {
                 let before = p.dot(id);
                 for ev in batch {
@@ -665,6 +667,7 @@ impl Workspace {
                         AgentEvent::SessionStarted(sid) => session = Some(sid),
                         AgentEvent::Models { current, options } => p.set_models(id, current, options, cx),
                         AgentEvent::Usage { used, size } => p.set_usage(id, used, size, cx),
+                        AgentEvent::Steered(ok) => p.steered(id, ok, cx),
                         AgentEvent::TurnEnded(reason) => {
                             // The usage limit says when it resets: keep it in the status bar.
                             reset = match &reason {
@@ -707,7 +710,10 @@ impl Workspace {
             }
             if turn_ended {
                 self.bug_answered(id, cx);
-                // What was written while Claude worked goes out now (only on the chat on screen).
+            }
+            // What could not join the turn goes out once it ended (only on the chat on screen).
+            let idle = self.assistant.read(cx).chat_by_id(id).is_some_and(|c| c.phase == crate::model::chat::Phase::Ready);
+            if (turn_ended || steer_refused) && idle {
                 if self.assistant_active_id.as_deref() == Some(id) {
                     let chat = id.to_string();
                     if let Some(q) = self.assistant.update(cx, |p, cx| p.take_queued(&chat, cx)) {
@@ -838,6 +844,25 @@ impl Workspace {
 
     /// The user's message, plus the attached file or selection, goes to the agent. Only then is the
     /// text box emptied. With no agent the text stays, a notice says so and Reiniciar chat shows.
+    /// A message written while Claude works goes into the running turn (`Steered` answers).
+    fn assistant_steer(&mut self, text: String, attach: bool, images: Vec<(String, Vec<u8>)>, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut parts = vec![PromptPart::Text(text)];
+        parts.extend(images.into_iter().map(|(mime, png)| PromptPart::Image { mime, png }));
+        if attach {
+            parts.extend(self.attachment_part(cx));
+        }
+        let id = self.assistant_active_id.clone();
+        match self.active_live_mut().and_then(|l| l.handle.as_ref()) {
+            Some(agent) => agent.steer(parts),
+            // No agent: it waits like an old adapter's refusal would make it.
+            None => {
+                if let Some(id) = id {
+                    self.assistant.update(cx, |p, cx| p.steered(&id, false, cx));
+                }
+            }
+        }
+    }
+
     /// `queued`: the message waited for the turn to end, so the text box (maybe being typed in) stays.
     fn assistant_send(&mut self, text: String, attach: bool, images: Vec<(String, Vec<u8>)>, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_live().and_then(|l| l.handle.as_ref()).is_none() {

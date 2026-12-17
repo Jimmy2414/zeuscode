@@ -143,6 +143,9 @@ pub enum AgentEvent {
     ToolUpdate(ToolUpdate),
     Permission { tool: ToolInfo, options: Vec<PermOption>, reply: PermissionReply },
     TurnEnded(StopReason),
+    /// Answer to a steer: `true` = the message went into the turn (or started one); `false` = the
+    /// agent cannot take it now, so it should be sent when the turn ends.
+    Steered(bool),
     /// The agent's `/` commands (`available_commands_update`).
     Commands(Vec<SlashCommand>),
     NeedsLogin,

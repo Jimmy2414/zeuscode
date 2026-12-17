@@ -72,6 +72,12 @@ impl AgentHandle {
         let _ = self.cmds.send(AgentCmd::Prompt(parts));
     }
 
+    /// A message while Claude works: it joins the running turn, like typing in Claude Code's
+    /// terminal. [`AgentEvent::Steered`] says whether it went in.
+    pub fn steer(&self, parts: Vec<PromptPart>) {
+        let _ = self.cmds.send(AgentCmd::Steer(parts));
+    }
+
     /// Switches Claude Code's session mode (`default`, or `plan`, which cannot edit files).
     pub fn set_mode(&self, mode: &str) {
         let _ = self.cmds.send(AgentCmd::SetMode(mode.to_string()));
