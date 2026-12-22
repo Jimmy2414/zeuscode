@@ -9313,7 +9313,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-agent"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
@@ -9326,7 +9326,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-app"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -9351,7 +9351,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-board"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -9362,7 +9362,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "thiserror 2.0.21",
  "toml 0.8.23",
@@ -9371,7 +9371,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-debug"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde_json",
  "tungstenite",
@@ -9380,7 +9380,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-git"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "thiserror 2.0.21",
  "zeus-core",
@@ -9388,7 +9388,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-lsp"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "lsp-types",
  "serde_json",
@@ -9398,7 +9398,7 @@ dependencies = [
 
 [[package]]
 name = "zeus-terminal"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "alacritty_terminal",
  "zeus-core",
