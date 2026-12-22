@@ -34,6 +34,23 @@ pub fn project_kind(root: &Path) -> ProjectKind {
     }
 }
 
+/// Every file of a scanned tree as (full path, path relative to `root` with `/`), for Ctrl+K.
+pub fn flat_files(nodes: &[FileNode], root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    fn walk(nodes: &[FileNode], root: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for n in nodes {
+            if n.is_dir {
+                walk(&n.children, root, out);
+            } else {
+                let rel = n.path.strip_prefix(root).unwrap_or(&n.path).to_string_lossy().replace('\\', "/");
+                out.push((n.path.clone(), rel));
+            }
+        }
+    }
+    walk(nodes, root, &mut out);
+    out
+}
+
 /// The folder tree, folders first, sorted case-insensitively, at most `max_entries` nodes.
 pub fn scan(root: &Path, max_entries: usize) -> Vec<FileNode> {
     let mut budget = max_entries;

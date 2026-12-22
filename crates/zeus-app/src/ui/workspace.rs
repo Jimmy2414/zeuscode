@@ -34,7 +34,7 @@ use crate::model::diagnostics::{first_error, marks_for, source_path};
 use crate::model::files::{project_kind, real_path, scan, FileNode, ProjectKind};
 use crate::model::run::{kill_tree_args, compile_only_fqbn, compile_only_text, outcome_text, plan_run, RunGuard, RunPlan, RunState};
 use crate::model::serial::{MonitorCoordinator, SerialBuffer, BAUD_RATES, DEFAULT_BAUD};
-use crate::model::settings::{settings_dir, Appearance, Settings};
+use crate::model::settings::{settings_dir, Appearance, Settings, UiMode};
 use crate::model::tabs::{CloseResult, Tabs};
 use crate::model::zoom::{code_zoom, pinch_steps, wheel_line_steps, wheel_pixel_steps, Zoom, ZoomGesture};
 use crate::ui::lsp_bridge::{LspBridge, LspCompletion, LspHover, TsLive};
@@ -293,6 +293,8 @@ pub struct Workspace {
     diff: Option<Entity<DiffView>>,
     /// A commit from the history, in the center (under an open diff).
     commit_view: Option<Entity<CommitView>>,
+    /// The conflict resolver (a pull or a chat's merge stopped on conflicts), in the center.
+    conflict_view: Option<Entity<crate::ui::conflict_view::ConflictView>>,
     /// "Ver en grande" of a permission's diff, in the center.
     big_diff: Option<Entity<crate::ui::big_diff::BigDiff>>,
     /// 🔀 the PR assistant, in the center.
@@ -335,6 +337,10 @@ pub struct Workspace {
     our_pids: Vec<u32>,
     /// Ctrl+B: the left panel is shown (folded away for more code on small screens).
     left_open: bool,
+    /// Foco: the side panel was opened by the mouse at the left edge; it closes when the mouse leaves.
+    left_peek: bool,
+    /// Foco: the shortcuts hint at the bottom shows until this moment.
+    focus_hint_until: Option<std::time::Instant>,
     /// When Claude's usage limit resets (from the last limit error), until a turn ends well again.
     limit_reset: Option<String>,
     /// The CI state of the checked-out branch (`gh run list`), when gh and a run exist.
@@ -415,6 +421,7 @@ impl Workspace {
         });
 
         let settings = Settings::load(&settings_dir());
+        let settings_mode = settings.ui_mode;
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             root: None,
@@ -461,6 +468,7 @@ impl Workspace {
             palette: None,
             diff: None,
             commit_view: None,
+            conflict_view: None,
             big_diff: None,
             components: None,
             pr_view: None,
@@ -483,7 +491,9 @@ impl Workspace {
             our_pids: Vec::new(),
             update: None,
             updating: false,
-            left_open: true,
+            left_open: settings_focus_left(&settings_mode),
+            left_peek: false,
+            focus_hint_until: None,
             plans: Vec::new(),
             open_plans: HashSet::new(),
             board_open: false,
@@ -550,6 +560,20 @@ impl Workspace {
             GitPanelEvent::BranchChanged => {
                 this.reload_from_disk(window, cx);
                 this.refresh_copies(window, cx);
+            }
+            GitPanelEvent::ResolveConflict { path, kind } => {
+                // The conflict list stays at hand next to the resolver (Foco keeps the panel closed).
+                if this.settings.ui_mode != UiMode::Focus {
+                    this.left = LeftTab::Git;
+                    this.left_open = true;
+                }
+                this.open_conflict(path.clone(), *kind, window, cx)
+            }
+            GitPanelEvent::OpenIncomingDiff(path) => this.open_incoming_diff(path.clone(), window, cx),
+            GitPanelEvent::MergeEnded => {
+                this.conflict_view = None;
+                this.reload_from_disk(window, cx);
+                cx.notify();
             }
         }));
         this._subscriptions.push(cx.observe(&git, |_, _, cx| cx.notify()));
@@ -737,6 +761,7 @@ impl Workspace {
         let Ok(text) = std::fs::read_to_string(&path) else { return };
         self.diff = None;
         self.commit_view = None;
+        self.conflict_view = None;
         self.new_project = None;
         self.stash_active(cx);
         self.tabs.open(path, text);
@@ -786,6 +811,19 @@ impl Workspace {
             let title = if c.title.is_empty() { t(LANG, "chats.untitled") } else { c.title.clone() };
             extra.push((PaletteItem::Chat(c.id.clone()), format!("💬 {title}")));
         }
+        // Every side section (in Calma/Foco most of them live only here) and the agents board.
+        for (id, tab) in shell::PANELS {
+            if tab != LeftTab::Supabase || self.has_supabase() {
+                extra.push((PaletteItem::Panel(id), tf(LANG, "palette.panel", &[("name", &shell::left_label(tab))])));
+            }
+        }
+        extra.push((PaletteItem::Panel("board"), tf(LANG, "palette.panel", &[("name", &t(LANG, "board.title"))])));
+        // The project's files, last (they are many).
+        if let Some(root) = &self.root {
+            for (path, rel) in crate::model::files::flat_files(&scan(root, MAX_TREE_ENTRIES), root) {
+                extra.push((PaletteItem::File(path), rel));
+            }
+        }
         let palette = cx.new(|cx| CommandPalette::new(available, extra, window, cx));
         self._overlay_subs.insert("palette", cx.subscribe_in(&palette, window, |this, _, ev: &PaletteEvent, window, cx| {
             this.palette = None;
@@ -793,6 +831,13 @@ impl Workspace {
                 PaletteEvent::Pick(PaletteItem::Command(id)) => this.run_command(*id, window, cx),
                 PaletteEvent::Pick(PaletteItem::Project(p)) => this.switch_project(p.clone(), window, cx),
                 PaletteEvent::Pick(PaletteItem::Chat(id)) => this.open_chat(id, window, cx),
+                PaletteEvent::Pick(PaletteItem::File(p)) => this.open_file(p.clone(), window, cx),
+                PaletteEvent::Pick(PaletteItem::Panel("board")) => this.toggle_board(cx),
+                PaletteEvent::Pick(PaletteItem::Panel(id)) => {
+                    if let Some((_, tab)) = shell::PANELS.iter().find(|(p, _)| p == id) {
+                        this.open_left(*tab, window, cx);
+                    }
+                }
                 PaletteEvent::Close => this.focus_handle.focus(window, cx),
             }
             cx.notify();
@@ -835,6 +880,20 @@ impl Workspace {
             CommandId::CreateTest => self.create_test_for_cursor(window, cx),
             CommandId::UndoMove => self.map.update(cx, |m, cx| m.undo_last(cx)),
             CommandId::ToggleAssistant => self.toggle_assistant(window, cx),
+            CommandId::UiFull => self.set_ui_mode(UiMode::Full, window, cx),
+            CommandId::UiCalm => self.set_ui_mode(UiMode::Calm, window, cx),
+            CommandId::UiFocus => self.set_ui_mode(UiMode::Focus, window, cx),
+            CommandId::GitPull => {
+                self.open_left(LeftTab::Git, window, cx);
+                self.git.update(cx, |g, cx| g.bring(window, cx));
+            }
+            CommandId::ToggleSidebar => self.on_toggle_sidebar(&ToggleSidebar, window, cx),
+            CommandId::ToggleBottomPanel => self.on_toggle_bottom_panel(&ToggleBottomPanel, window, cx),
+            CommandId::ReportBug => {
+                let url = crate::model::report::bug_report_url(env!("CARGO_PKG_VERSION"), &crate::model::report::os_name(), &zeus_core::log::tail(60));
+                cx.open_url(&url);
+            }
+            CommandId::About => self.show_about(window, cx),
         }
     }
 
@@ -1458,6 +1517,76 @@ impl Workspace {
                         cx.notify();
                     }));
                     this.diff = Some(view);
+                    cx.notify();
+                }
+                Err(e) => window.push_notification(e.message(LANG), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// What the incoming commits change in one file (Git → Lo que viene).
+    fn open_incoming_diff(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let lines = cx.background_executor().spawn(async move { zeus_git::incoming_file_diff(&SystemRunner::default(), &root, &p) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match lines {
+                Ok(lines) => {
+                    let view = cx.new(|_| DiffView::new(path, lines));
+                    this._overlay_subs.insert("diff", cx.subscribe_in(&view, window, |this, _, _: &CloseDiff, _, cx| {
+                        this.diff = None;
+                        cx.notify();
+                    }));
+                    this.conflict_view = None;
+                    this.diff = Some(view);
+                    cx.notify();
+                }
+                Err(e) => window.push_notification(e.message(LANG), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a file with conflicts in the resolver (center).
+    pub(super) fn open_conflict(&mut self, path: String, kind: zeus_git::MergeKind, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::conflict_view::{ConflictEvent, ConflictView};
+        let Some(root) = self.root.clone() else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            let (r, p) = (root.clone(), path.clone());
+            let body = cx.background_executor().spawn(async move { crate::ui::conflict_view::load(&r, &p) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match body {
+                Ok(body) => {
+                    let view = cx.new(|_| ConflictView::new(root, path, kind, body));
+                    this._overlay_subs.insert("conflict", cx.subscribe_in(&view, window, move |this, _, ev: &ConflictEvent, window, cx| match ev {
+                        ConflictEvent::Close => {
+                            this.conflict_view = None;
+                            cx.notify();
+                        }
+                        ConflictEvent::Resolved { path, next } => {
+                            window.push_notification(tf(LANG, "conflict.saved", &[("file", path)]), cx);
+                            this.git.update(cx, |g, cx| g.conflict_resolved(cx));
+                            this.reload_from_disk(window, cx);
+                            match next.clone() {
+                                Some(n) => this.open_conflict(n, kind, window, cx),
+                                None => {
+                                    this.conflict_view = None;
+                                    this.left = LeftTab::Git;
+                                    this.left_open = true;
+                                }
+                            }
+                            cx.notify();
+                        }
+                        ConflictEvent::AskAi(prompt) => {
+                            this.new_chat(window, cx);
+                            this.assistant.update(cx, |p, cx| p.set_input_text(prompt, window, cx));
+                        }
+                        ConflictEvent::OpenInEditor(file) => this.open_file(file.clone(), window, cx),
+                        ConflictEvent::Notify(msg) => window.push_notification(msg.clone(), cx),
+                    }));
+                    this.diff = None;
+                    this.commit_view = None;
+                    this.conflict_view = Some(view);
                     cx.notify();
                 }
                 Err(e) => window.push_notification(e.message(LANG), cx),
@@ -2329,6 +2458,9 @@ impl Workspace {
                 .item(entry(&v, CommandId::ToggleAssistant))
                 .item(entry(&v, CommandId::Components))
                 .item(entry(&v, CommandId::RunChangedTests))
+                .separator()
+                .item(entry(&v, CommandId::UiCalm))
+                .item(entry(&v, CommandId::UiFocus))
                 .separator();
             let sources = import_sources();
             if sources.is_empty() {
@@ -2416,6 +2548,21 @@ impl Workspace {
                     cx.notify();
                 }))),
         )
+    }
+
+    /// Completa / Calma / Foco. The quiet theme follows unless the user picked one.
+    pub(super) fn set_ui_mode(&mut self, mode: UiMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.ui_mode = mode;
+        if mode == UiMode::Focus {
+            self.left_open = false;
+            self.show_focus_hint(cx);
+        } else {
+            self.left_open = true;
+        }
+        self.left_peek = false;
+        theme::apply(&self.settings, Some(window), cx);
+        let _ = self.settings.save(&settings_dir());
+        cx.notify();
     }
 
     fn set_theme(&mut self, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -2595,7 +2742,9 @@ impl Workspace {
         self.output_child.is_some() && self.output_kind == OutputKind::Process
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The status bar; `minimal`: its items without the bar (for the top line of Calma/Foco): ▶
+    /// as yellow text, errors only when there are some, no usage meter.
+    fn render_status(&self, minimal: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.guard.is_busy();
         let bar = self.bar();
         let running = self.program_running();
@@ -2622,6 +2771,7 @@ impl Workspace {
         let view_baud = cx.entity();
         let view_theme = cx.entity();
         let current_baud = self.baud;
+        let current_mode = self.settings.ui_mode;
         let theme = cx.theme().clone();
         // "TS · 0 errores" for the open file, from the language server (red when there are errors).
         let lang_status = self.tabs.active().and_then(|tab| {
@@ -2634,20 +2784,29 @@ impl Workspace {
             Some((format!("{short} · {}", tf(LANG, "status.errors", &[("n", &n.to_string())])), n > 0))
         });
         let run_disabled = busy || self.root.is_none();
+        let lang_status = if minimal { lang_status.filter(|(_, errors)| *errors) } else { lang_status };
 
         h_flex()
             .w_full()
-            .h(px(30.))
             .flex_none()
-            .px_3()
             .gap(px(18.))
-            .bg(theme.title_bar)
-            .border_t_1()
-            .border_color(theme.border)
-            .font_family(theme.mono_font_family.clone())
             .text_xs()
             .text_color(theme.muted_foreground)
-            .when(bar.show_run && !running, |row| {
+            .when(!minimal, |row| {
+                row.h(px(30.)).px_3().bg(theme.title_bar).border_t_1().border_color(theme.border).font_family(theme.mono_font_family.clone())
+            })
+            .when(minimal && bar.show_run && !running, |row| {
+                row.child(
+                    div()
+                        .id("run")
+                        .flex_none()
+                        .text_color(theme.yellow)
+                        .when(run_disabled, |d| d.opacity(0.45))
+                        .when(!run_disabled, |d| d.cursor_pointer().hover(|s| s.opacity(0.8)).on_click(cx.listener(|this, _, window, cx| this.run(window, cx))))
+                        .child(run_label.clone()),
+                )
+            })
+            .when(!minimal && bar.show_run && !running, |row| {
                 // The page's green pill; its dark text is the page's fixed tint.
                 row.child(
                     div()
@@ -2861,7 +3020,7 @@ impl Workspace {
                     .child(status_text)
                     .on_click(cx.listener(|this, _, window, cx| this.go_to_first_error(window, cx))),
             )
-            .child(self.render_usage(cx))
+            .when(!minimal, |row| row.child(self.render_usage(cx)))
             .child(
                 div()
                     .id("ai-status")
@@ -2886,6 +3045,13 @@ impl Workspace {
                     let view = view_theme.clone();
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                         view.update(cx, |this, cx| this.set_appearance(appearance, window, cx));
+                    }));
+                }
+                menu = menu.separator().label(t(LANG, "ui.mode"));
+                for (id, mode) in [(CommandId::UiFull, UiMode::Full), (CommandId::UiCalm, UiMode::Calm), (CommandId::UiFocus, UiMode::Focus)] {
+                    let view = view_theme.clone();
+                    menu = menu.item(PopupMenuItem::new(t(LANG, command_spec(id).label_key)).checked(current_mode == mode).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.set_ui_mode(mode, window, cx));
                     }));
                 }
                 menu = menu.separator();
@@ -2925,18 +3091,36 @@ impl Render for Workspace {
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(cx.theme().mono_font_size);
 
+        let mode = self.settings.ui_mode;
+        if mode == UiMode::Focus && self.focus_hint_until.is_none() {
+            self.show_focus_hint(cx);
+        }
+        let minimal = mode != UiMode::Full;
+        let focus = mode == UiMode::Focus;
+        if self.assistant.read(cx).plain != minimal {
+            self.assistant.update(cx, |a, _| a.plain = minimal);
+        }
+        // Foco: the code in a centered reading column (about 100 characters wide).
+        let editor_box = if focus {
+            let w = cx.theme().mono_font_size * 62.;
+            h_flex().w_full().flex_1().min_h_0().justify_center().child(v_flex().h_full().w_full().max_w(w).relative().child(self.render_focus_line(cx)).child(div().flex_1().min_h_0().child(editor)).child(ctrl_wheel_zoom(cx.entity().downgrade()))).into_any_element()
+        } else {
+            v_flex().w_full().flex_1().relative().child(editor).child(ctrl_wheel_zoom(cx.entity().downgrade())).into_any_element()
+        };
         let top = v_flex()
             .size_full()
-            .child(self.render_tabs(cx))
+            .when(mode == UiMode::Full, |v| v.child(self.render_tabs(cx)))
+            .when(mode == UiMode::Calm, |v| v.child(self.render_tabs_plain(cx)))
             .child(match (&self.diff, &self.commit_view) {
                 _ if self.new_project.is_some() => v_flex().w_full().flex_1().min_h_0().children(self.new_project.clone()),
+                (None, None) if self.conflict_view.is_some() => v_flex().w_full().flex_1().min_h_0().children(self.conflict_view.clone()),
                 _ if self.big_diff.is_some() => v_flex().w_full().flex_1().min_h_0().children(self.big_diff.clone()),
                 _ if self.pr_view.is_some() => v_flex().w_full().flex_1().min_h_0().children(self.pr_view.clone()),
                 _ if self.components.is_some() => v_flex().w_full().flex_1().min_h_0().children(self.components.clone()),
                 _ if self.board_open => v_flex().w_full().flex_1().min_h_0().child(self.render_board(cx)),
                 (Some(d), _) => v_flex().w_full().flex_1().min_h_0().child(d.clone()),
                 (None, Some(c)) => v_flex().w_full().flex_1().min_h_0().child(c.clone()),
-                (None, None) => v_flex().w_full().flex_1().relative().child(editor).child(ctrl_wheel_zoom(cx.entity().downgrade())),
+                (None, None) => v_flex().w_full().flex_1().min_h_0().child(editor_box),
             });
         // 🔀 A PR open: code | PR side by side, the divider drags.
         let top = match self.pr_side.clone() {
@@ -3000,19 +3184,20 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_debug_step_into))
             .on_action(cx.listener(Self::on_debug_step_out))
             .on_action(cx.listener(Self::on_debug_stop))
-            .child(self.render_menu_bar(cx))
+            .when(!minimal, |v| v.child(self.render_menu_bar(cx)))
+            .when(minimal, |v| v.child(self.render_topline(cx)))
             .child(if self.map_open {
                 div().flex_1().min_h_0().w_full().relative().child(self.map.clone()).child(ctrl_wheel_zoom(cx.entity().downgrade())).into_any_element()
             } else {
                 let view = cx.entity().downgrade();
                 // Only the space left between the menu and the status bar: long output (npm run dev)
                 // must scroll inside its panel, never push the status bar out of the window.
-                h_flex().flex_1().min_h_0().w_full().overflow_hidden().child(self.render_rail(cx)).child(div().flex_1().min_w_0().h_full().child(h_resizable("main")
+                h_flex().flex_1().min_h_0().w_full().overflow_hidden().relative().when(!minimal, |h| h.child(self.render_rail(cx))).when(focus && !self.left_open, |h| h.child(self.render_peek_edge(cx))).child(div().flex_1().min_w_0().h_full().child(h_resizable("main")
                     .on_resize(move |state, _, cx| {
                         let sizes = state.read(cx).sizes().clone();
                         let _ = view.update(cx, |this, _| this.assistant_resized(&sizes));
                     })
-                    .child(resizable_panel().size(px(260.)).visible(self.left_open).child(self.render_left(cx)))
+                    .child(resizable_panel().size(px(260.)).visible(self.left_open).child(self.render_left_box(cx)))
                     .child(resizable_panel().child(center))
                     .child(
                         resizable_panel()
@@ -3024,7 +3209,8 @@ impl Render for Workspace {
                     .into_any_element()
             })
             .children(self.render_import_bar(cx))
-            .child(self.render_status(cx))
+            .when(!minimal, |v| v.child(self.render_status(false, cx)))
+            .children(self.render_focus_hint(cx))
             .children(self.palette.clone().map(|p| {
                 // Over everything, top center; a click outside closes it.
                 div()
@@ -3095,6 +3281,11 @@ fn ctrl_wheel_zoom(view: WeakEntity<Workspace>) -> impl IntoElement {
     )
     .absolute()
     .inset_0()
+}
+
+/// The side panel starts open except in Foco.
+fn settings_focus_left(mode: &UiMode) -> bool {
+    *mode != UiMode::Focus
 }
 
 /// `(0, 2, 3)` → `"0.2.3"`.

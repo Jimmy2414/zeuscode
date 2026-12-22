@@ -367,6 +367,25 @@ pub fn merge_branch(runner: &dyn CommandRunner, root: &Path, branch: &str, msg: 
     }
 }
 
+/// Like [`merge_branch`], but a merge with conflicts stays open so the user resolves it (Git →
+/// conflictos); `Conflicts` lists the files.
+pub fn merge_branch_open(runner: &dyn CommandRunner, root: &Path, branch: &str, msg: &str) -> Result<MergeResult, GitError> {
+    if !valid_branch_name(branch) {
+        return Err(GitError::BadBranchName);
+    }
+    let out = git(runner, root, &["merge", "--no-ff", "-m", msg, branch])?;
+    if out.status == 0 {
+        return Ok(MergeResult::Merged);
+    }
+    let conflicts = crate::unmerged(runner, root)?;
+    if conflicts.is_empty() {
+        let _ = git(runner, root, &["merge", "--abort"]);
+        Err(failure(&out))
+    } else {
+        Ok(MergeResult::Conflicts(conflicts))
+    }
+}
+
 /// Deletes the copy (even with uncommitted files) and its branch.
 pub fn remove_worktree(runner: &dyn CommandRunner, root: &Path, wt: &Path, branch: &str) -> Result<(), GitError> {
     let wt_s = wt.to_string_lossy().to_string();

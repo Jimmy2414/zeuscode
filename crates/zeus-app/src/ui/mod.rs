@@ -1,5 +1,6 @@
 //! GPUI views. They draw and wire; every decision lives in `crate::model`.
 pub mod commit_view;
+pub mod conflict_view;
 pub mod connect_card;
 pub mod diff_view;
 pub mod git_panel;

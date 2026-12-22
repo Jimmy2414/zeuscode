@@ -1,6 +1,7 @@
 //! Themes bundled into the binary (from gpui-component, Apache-2.0; see assets/themes/NOTICE.txt).
 pub const THEMES: &[&str] = &[
     include_str!("../../../../assets/themes/zeuscode.json"),
+    include_str!("../../../../assets/themes/zeuscode-minimal.json"),
     include_str!("../../../../assets/themes/adventure.json"),
     include_str!("../../../../assets/themes/alduin.json"),
     include_str!("../../../../assets/themes/asciinema.json"),

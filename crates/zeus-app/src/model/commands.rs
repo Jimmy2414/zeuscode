@@ -25,6 +25,14 @@ pub enum CommandId {
     ArchitectureNew,
     ArchitectureReview,
     CreateTest,
+    UiFull,
+    UiCalm,
+    UiFocus,
+    GitPull,
+    ToggleSidebar,
+    ToggleBottomPanel,
+    ReportBug,
+    About,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,6 +69,14 @@ static ALL: &[CommandSpec] = &[
     c(CommandId::ArchitectureNew, "cmd.arch_new", None),
     c(CommandId::ArchitectureReview, "cmd.arch_review", None),
     c(CommandId::CreateTest, "cmd.create_test", None),
+    c(CommandId::UiFull, "cmd.ui_full", None),
+    c(CommandId::UiCalm, "cmd.ui_calm", None),
+    c(CommandId::UiFocus, "cmd.ui_focus", None),
+    c(CommandId::GitPull, "cmd.git_pull", None),
+    c(CommandId::ToggleSidebar, "cmd.toggle_sidebar", Some("Ctrl+B")),
+    c(CommandId::ToggleBottomPanel, "cmd.toggle_bottom", Some("Ctrl+J")),
+    c(CommandId::ReportBug, "cmd.report_bug", None),
+    c(CommandId::About, "cmd.about", None),
 ];
 
 pub fn all() -> &'static [CommandSpec] {

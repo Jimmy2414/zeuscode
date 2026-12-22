@@ -1,7 +1,7 @@
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::*;
 
-use crate::model::settings::{Appearance, Settings};
+use crate::model::settings::{Appearance, Settings, UiMode};
 
 /// Loads the bundled themes into the registry (once, at startup).
 pub fn load_bundled(cx: &mut App) {
@@ -18,8 +18,13 @@ pub fn names(cx: &App) -> Vec<SharedString> {
 
 /// Name of the bundled default theme (the page's colors).
 pub const DEFAULT_THEME: &str = "ZeusCode";
+/// The quiet themes that go with the Calma and Foco interfaces.
+pub const MINIMAL_DARK: &str = "ZeusCode Mínimo";
+pub const MINIMAL_LIGHT: &str = "ZeusCode Mínimo claro";
 
-/// The theme to apply: the user's choice, or "ZeusCode" when none is chosen and the appearance is dark.
+/// The theme to apply: the user's choice; when none is chosen, "ZeusCode Mínimo" (claro or
+/// oscuro) with the Calma/Foco interface, and with Completa "ZeusCode" when dark (the light one is
+/// the built-in light theme).
 pub fn effective_theme(settings: &Settings, system_dark: bool) -> Option<&str> {
     if let Some(name) = &settings.theme {
         return Some(name.as_str());
@@ -29,7 +34,12 @@ pub fn effective_theme(settings: &Settings, system_dark: bool) -> Option<&str> {
         Appearance::Light => false,
         Appearance::System => system_dark,
     };
-    dark.then_some(DEFAULT_THEME)
+    match (settings.ui_mode, dark) {
+        (UiMode::Full, true) => Some(DEFAULT_THEME),
+        (UiMode::Full, false) => None,
+        (_, true) => Some(MINIMAL_DARK),
+        (_, false) => Some(MINIMAL_LIGHT),
+    }
 }
 
 /// Applies the saved appearance and theme; an unknown theme name falls back to the appearance.

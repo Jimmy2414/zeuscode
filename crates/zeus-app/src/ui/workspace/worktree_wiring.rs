@@ -7,7 +7,7 @@ use crate::model::chats::{prune_missing, worktree_of};
 use crate::ui::assistant::WorktreeBar;
 use crate::ui::big_diff::{BigDiff, BigDiffEvent};
 use zeus_agent::types::FileDiff;
-use zeus_git::{changed_files, commit_all_in, merge_base, merge_branch, remove_worktree, show_file, worktrees, MergeResult};
+use zeus_git::{changed_files, commit_all_in, merge_base, merge_branch_open, remove_worktree, show_file, worktrees, MergeResult};
 
 /// A chat's copy as last read from git.
 #[derive(Clone, Debug)]
@@ -201,7 +201,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Unir a mi rama: commit what is pending in the copy, then merge; conflicts undo the merge.
+    /// Unir a mi rama: commit what is pending in the copy, then merge; conflicts stay open for the resolver.
     pub(super) fn merge_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(root), Some((id, copy))) = (self.root.clone(), self.active_copy()) else { return };
         let dirty: Vec<String> = self.tabs.tabs().iter().filter(|t| t.dirty).filter_map(|t| t.path.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
@@ -210,7 +210,6 @@ impl Workspace {
             return;
         }
         let title = self.chats.get(&id).map(|c| c.title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| t(LANG, "chats.untitled"));
-        let base_branch = self.git.read(cx).branch().unwrap_or_else(|| "main".into());
         self.set_copy_working(&id, true, cx);
         cx.spawn_in(window, async move |this, cx| {
             let r = root.clone();
@@ -220,7 +219,7 @@ impl Workspace {
                 .spawn(async move {
                     let run = runner();
                     commit_all_in(&run, &wt, &format!("Chat: {msg}"))?;
-                    merge_branch(&run, &r, &br, &format!("Unir chat: {msg}"))
+                    merge_branch_open(&run, &r, &br, &format!("Unir chat: {msg}"))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -235,11 +234,16 @@ impl Workspace {
                         this.git.update(cx, |g, cx| g.refresh(cx));
                         this.reload_from_disk(window, cx);
                     }
+                    // The merge stays open: Git shows the conflicts and the first one opens in the resolver.
                     Ok(MergeResult::Conflicts(files)) => {
-                        let list = files.join(", ");
-                        this.chat_notice(&id, "wt.conflicts", list.clone(), cx);
-                        let ask = tf(LANG, "wt.ask_chat", &[("base", &base_branch), ("files", &list)]);
-                        this.assistant.update(cx, |p, cx| p.set_input_text(&ask, window, cx));
+                        this.chat_notice(&id, "wt.conflicts", files.join(", "), cx);
+                        this.left = LeftTab::Git;
+                        this.left_open = true;
+                        this.git.update(cx, |g, cx| g.refresh(cx));
+                        this.reload_from_disk(window, cx);
+                        if let Some(first) = files.first() {
+                            this.open_conflict(first.clone(), zeus_git::MergeKind::Merge, window, cx);
+                        }
                     }
                     Err(e) => this.chat_notice(&id, "wt.merge_failed", e.message(LANG), cx),
                 }

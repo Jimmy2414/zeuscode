@@ -10,6 +10,7 @@ use zeus_core::{t, Lang};
 use crate::model::commands::{filter, spec, CommandId};
 
 const LANG: Lang = Lang::Es;
+const MAX_ROWS: usize = 60;
 
 /// One row of the palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,10 @@ pub enum PaletteItem {
     Project(std::path::PathBuf),
     /// A chat of the open project, by id.
     Chat(String),
+    /// A side section (Planes, Servidores…) by id, or "board" for the agents.
+    Panel(&'static str),
+    /// A file of the open project.
+    File(std::path::PathBuf),
 }
 
 pub enum PaletteEvent {
@@ -67,12 +72,13 @@ impl CommandPalette {
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
             "down" if !self.shown.is_empty() => {
-                self.selected = (self.selected + 1) % self.shown.len();
+                self.selected = (self.selected + 1) % self.shown.len().min(MAX_ROWS);
                 cx.stop_propagation();
                 cx.notify();
             }
             "up" if !self.shown.is_empty() => {
-                self.selected = (self.selected + self.shown.len() - 1) % self.shown.len();
+                let n = self.shown.len().min(MAX_ROWS);
+                self.selected = (self.selected + n - 1) % n;
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -88,7 +94,8 @@ impl CommandPalette {
 impl Render for CommandPalette {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let rows = self.shown.iter().enumerate().map(|(i, item)| {
+        // Only the best rows are drawn: a project can bring thousands of files.
+        let rows = self.shown.iter().take(MAX_ROWS).enumerate().map(|(i, item)| {
             let (label, shortcut) = match item {
                 PaletteItem::Command(id) => (t(LANG, spec(*id).label_key), spec(*id).shortcut),
                 other => (self.labels.iter().find(|(x, _)| x == other).map(|(_, l)| l.clone()).unwrap_or_default(), None),

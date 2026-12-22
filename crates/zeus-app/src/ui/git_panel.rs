@@ -20,7 +20,7 @@ use zeus_core::{kill_tree, no_console_window, t, tf, CmdOutput, CommandRunner as
 use zeus_git::{
     branches, create_branch, switch_branch, valid_branch_name,
     activate_history, commit, commit_detail, error_for, is_repo, log, push_args, set_identity, stage, status, unstage, Commit, CommitDetail, FileChange,
-    FileState, GitError, GitProblem, RepoStatus, GIT_ENV,
+    FileState, GitError, GitProblem, RepoStatus, GIT_ENV, Incoming, MergeKind, MergeState, Strategy, SyncResult,
 };
 
 use crate::ui::connect_card::{ConnectCard, ConnectEvent};
@@ -28,6 +28,10 @@ use crate::ui::connect_card::{ConnectCard, ConnectEvent};
 const LANG: Lang = Lang::Es;
 const HISTORY: u32 = 50;
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
+/// How often the panel asks the server what is new (a quiet `git fetch`, nothing is joined).
+const FETCH_EVERY: Duration = Duration::from_secs(300);
+/// Incoming commits shown before "y N más".
+const INCOMING_SHOWN: usize = 8;
 
 pub enum GitPanelEvent {
     OpenDiff { path: String, staged: bool },
@@ -47,6 +51,12 @@ pub enum GitPanelEvent {
     AskAi(String),
     /// 📂 The branch is open in another folder (worktree): open that folder.
     OpenFolder(PathBuf),
+    /// A file with conflicts: open it in the resolver.
+    ResolveConflict { path: String, kind: MergeKind },
+    /// What the incoming commits change in this file.
+    OpenIncomingDiff(String),
+    /// The join finished or was cancelled: close the resolver.
+    MergeEnded,
 }
 
 impl EventEmitter<GitPanelEvent> for GitPanel {}
@@ -99,6 +109,21 @@ pub struct GitPanel {
     branch_query: Entity<InputState>,
     /// The project's e2e scripts (package.json), for "▶ e2e".
     e2e: Vec<String>,
+    /// What the last fetch brought for the current branch (nothing is joined yet).
+    incoming: Option<Incoming>,
+    /// Files that would clash if joined now (`None`: unknown).
+    predicted: Option<Vec<String>>,
+    /// A merge/rebase waiting for the user, with its conflicts.
+    merge: Option<MergeState>,
+    /// Most conflicts seen in this join, for "resueltos x de y".
+    merge_total: usize,
+    /// How to join when both sides have commits.
+    strategy: Strategy,
+    /// When the last fetch (quiet or not) finished.
+    last_fetch: Option<std::time::Instant>,
+    quiet_fetching: bool,
+    /// Right after opening a project: a join left half done (earlier session) opens the resolver.
+    announce_merge: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -160,6 +185,14 @@ impl GitPanel {
             }
         })
         .detach();
+        // Every 5 minutes: ask the server what is new (never joins anything).
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(FETCH_EVERY).await;
+            if this.update(cx, |this, cx| this.fetch_quiet(false, cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
         let connect = cx.new(|cx| ConnectCard::new(window, cx));
         let branch_query = cx.new(|cx| InputState::new(window, cx).placeholder(t(LANG, "git.branch_search")));
         let subs = vec![cx.subscribe(&branch_query, |_, _, ev: &InputEvent, cx| {
@@ -201,6 +234,14 @@ impl GitPanel {
             branch_picker: false,
             branch_query,
             e2e: Vec::new(),
+            incoming: None,
+            predicted: None,
+            merge: None,
+            merge_total: 0,
+            strategy: Strategy::Merge,
+            last_fetch: None,
+            quiet_fetching: false,
+            announce_merge: false,
             _subs: subs,
         }
     }
@@ -220,7 +261,51 @@ impl GitPanel {
         self.history.clear();
         self.problem = None;
         self.show_connect = false;
+        self.incoming = None;
+        self.predicted = None;
+        self.merge = None;
+        self.merge_total = 0;
+        self.last_fetch = None;
+        self.announce_merge = true;
         self.refresh(cx);
+        self.fetch_quiet(true, cx);
+    }
+
+    /// "Git: traer cambios" from Ctrl+K: the same as the Traer button.
+    pub fn bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_none() && !self.working && self.merge.is_none() {
+            self.start_remote(Remote::Pull, window, cx);
+        }
+    }
+
+    /// A join is waiting for the user (conflicts), for the rest of the window.
+    pub fn merge_state(&self) -> Option<&MergeState> {
+        self.merge.as_ref()
+    }
+
+    /// Commits the server has that this branch does not (as of the last fetch).
+    pub fn behind(&self) -> u32 {
+        self.status.behind
+    }
+
+    /// Asks the server what is new, in the background and without any message (no network, no
+    /// sign-in: nothing happens). `force`: even if it asked less than a minute ago.
+    pub fn fetch_quiet(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let recent = self.last_fetch.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+        if self.quiet_fetching || self.remote.is_some() || self.working || self.is_repo == Some(false) || self.origin.is_none() && self.is_repo.is_some() || (recent && !force) {
+            return;
+        }
+        self.quiet_fetching = true;
+        cx.spawn(async move |this, cx| {
+            let _ = cx.background_executor().spawn(async move { zeus_git::fetch(&runner(), &root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.quiet_fetching = false;
+                this.last_fetch = Some(std::time::Instant::now());
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Changed files, for the "Git (n)" tab.
@@ -422,13 +507,18 @@ impl GitPanel {
                 .spawn(async move {
                     let r = runner();
                     if !is_repo(&r, &root) {
-                        return (false, None, Ok((RepoStatus::default(), Vec::new(), (Vec::new(), Vec::new(), Vec::new()))));
+                        return (false, None, Ok((RepoStatus::default(), Vec::new(), (Vec::new(), Vec::new(), Vec::new()), (None, None, None))));
                     }
                     let st = status(&r, &root).and_then(|s| log(&r, &root, HISTORY).map(|l| (s, l)));
                     let local = branches(&r, &root).map(|b| b.local).unwrap_or_default();
                     let remote = zeus_git::remote_branches(&r, &root).unwrap_or_default();
                     let wts = zeus_git::worktrees(&r, &root).unwrap_or_default();
-                    (true, origin_url(&r, &root), st.map(|(s, l)| (s, l, (local, remote, wts))))
+                    let merge = zeus_git::merge_state(&r, &root).ok().flatten();
+                    let behind = st.as_ref().map(|(s, _)| s.behind).unwrap_or(0);
+                    let inc = if merge.is_none() && behind > 0 { zeus_git::incoming(&r, &root).ok().flatten() } else { None };
+                    let predicted = if inc.is_some() { zeus_git::predict_conflicts(&r, &root) } else { None };
+                    let sync = (inc, predicted, merge);
+                    (true, origin_url(&r, &root), st.map(|(s, l)| (s, l, (local, remote, wts), sync)))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -436,10 +526,28 @@ impl GitPanel {
                 this.is_repo = Some(repo);
                 this.origin = origin;
                 match data {
-                    Ok((s, l, b)) => {
+                    Ok((s, l, b, (inc, predicted, merge))) => {
                         this.status = s;
                         this.history = l;
                         (this.branches, this.remote_branches, this.worktrees) = b;
+                        this.incoming = inc;
+                        this.predicted = predicted;
+                        let was_merging = this.merge.is_some();
+                        match &merge {
+                            Some(m) => this.merge_total = this.merge_total.max(m.conflicts.len()),
+                            None => this.merge_total = 0,
+                        }
+                        this.merge = merge;
+                        if was_merging && this.merge.is_none() {
+                            cx.emit(GitPanelEvent::MergeEnded);
+                        }
+                        if std::mem::take(&mut this.announce_merge) && !was_merging {
+                            if let Some(m) = &this.merge {
+                                if let Some(first) = m.conflicts.first() {
+                                    cx.emit(GitPanelEvent::ResolveConflict { path: first.clone(), kind: m.kind });
+                                }
+                            }
+                        }
                         if this.status.branch != this.pr_branch {
                             this.refresh_pr(cx);
                         }
@@ -602,7 +710,9 @@ impl GitPanel {
                 .spawn(async move {
                     let args = match kind {
                         Remote::Push => push_args(&runner(), &root)?,
-                        Remote::Pull => vec!["pull".into(), "--ff-only".into()],
+                        // Traer = fetch first (it may wait on the network: cancellable), then the
+                        // join runs locally with the chosen strategy (`join_incoming`).
+                        Remote::Pull => vec!["fetch".into(), "--prune".into()],
                     };
                     let mut cmd = Command::new("git");
                     cmd.arg("-c").arg("core.quotePath=false").args(&args).current_dir(&root);
@@ -630,8 +740,18 @@ impl GitPanel {
                 this.remote = None;
                 match result {
                     Ok(true) => this.problem = Some(t(LANG, "git.cancelled")),
+                    Ok(false) if kind == Remote::Pull => {
+                        this.last_fetch = Some(std::time::Instant::now());
+                        this.join_incoming(window, cx);
+                        return;
+                    }
                     Ok(false) => {}
                     Err(e) => {
+                        // Push refused because the server has new work: show what comes.
+                        if matches!(e, GitError::Problem(GitProblem::Rejected, _)) {
+                            this.last_fetch = None;
+                            this.fetch_quiet(true, cx);
+                        }
                         if opens_connect(&e) {
                             this.open_connect(window, cx);
                         }
@@ -643,6 +763,241 @@ impl GitPanel {
             });
         })
         .detach();
+    }
+
+    /// After the fetch: joins the upstream with the chosen strategy (local changes go aside and come
+    /// back). Conflicts leave the join open and the first file opens in the resolver.
+    fn join_incoming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let strategy = self.strategy;
+        self.working = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = runner();
+                    // Nothing new after all (or no upstream): nothing to join.
+                    if zeus_git::upstream(&r, &root)?.is_none() || status(&r, &root)?.behind == 0 {
+                        return Ok(SyncResult::Done);
+                    }
+                    zeus_git::integrate(&r, &root, strategy)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                match result {
+                    Ok(SyncResult::Done) => cx.emit(GitPanelEvent::BranchChanged),
+                    Ok(SyncResult::Conflicts(files)) => {
+                        cx.emit(GitPanelEvent::BranchChanged);
+                        let kind = if strategy == Strategy::Rebase { MergeKind::Rebase } else { MergeKind::Merge };
+                        this.merge_total = files.len();
+                        if let Some(first) = files.first() {
+                            cx.emit(GitPanelEvent::ResolveConflict { path: first.clone(), kind });
+                        }
+                    }
+                    Err(e) => this.problem = Some(e.message(LANG)),
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Terminar unión" (every conflict resolved) or "Cancelar unión" (all back as before).
+    fn end_merge(&mut self, finish: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(root), Some(m)) = (self.root.clone(), self.merge.clone()) else { return };
+        self.working = true;
+        self.problem = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let kind = m.kind;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = runner();
+                    if finish {
+                        zeus_git::finish_merge(&r, &root, kind)
+                    } else {
+                        zeus_git::abort_merge(&r, &root, kind).map(|_| SyncResult::Done)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                match result {
+                    Ok(SyncResult::Done) => {}
+                    // A rebase goes commit by commit: the next one may clash too.
+                    Ok(SyncResult::Conflicts(files)) => {
+                        this.merge_total = files.len();
+                        if let Some(first) = files.first() {
+                            cx.emit(GitPanelEvent::ResolveConflict { path: first.clone(), kind });
+                        }
+                    }
+                    Err(e) => this.problem = Some(e.message(LANG)),
+                }
+                cx.emit(GitPanelEvent::BranchChanged);
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Called by the resolver after it saved a file: read the state again.
+    pub fn conflict_resolved(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+    }
+
+    /// ⚠ Uniendo: the files with conflicts, how many are done, Terminar / Cancelar.
+    fn render_merge(&self, m: &MergeState, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let left = m.conflicts.len();
+        let total = self.merge_total.max(left);
+        let done = total - left;
+        let upstream = self.status.upstream.clone().unwrap_or_else(|| "origin".into());
+        let title = match m.kind {
+            MergeKind::Merge => tf(LANG, "git.merge.title", &[("up", &upstream)]),
+            MergeKind::Rebase => tf(LANG, "git.merge.title_rebase", &[("up", &upstream)]),
+        };
+        let kind = m.kind;
+        let pct = if total == 0 { 1. } else { done as f32 / total as f32 };
+        v_flex()
+            .mx_2()
+            .mt_1()
+            .p_2()
+            .gap_1()
+            .rounded(px(8.))
+            .bg(theme.danger.opacity(0.08))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(theme.foreground).child(title))
+            .child(div().text_xs().text_color(theme.muted_foreground).child(tf(LANG, "git.merge.progress", &[("done", &done.to_string()), ("total", &total.to_string())])))
+            .child(div().h(px(4.)).w_full().rounded_full().bg(theme.border).child(div().h_full().rounded_full().bg(theme.green).w(relative(pct))))
+            .children(m.conflicts.iter().enumerate().map(|(i, f)| {
+                let path = f.clone();
+                h_flex()
+                    .id(("git-conflict", i))
+                    .px_1()
+                    .py(px(2.))
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(div().w(px(12.)).text_color(theme.danger).font_weight(FontWeight::BOLD).child("!"))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).font_family(theme.mono_font_family.clone()).child(f.clone()))
+                    .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(t(LANG, "git.merge.resolve")))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(GitPanelEvent::ResolveConflict { path: path.clone(), kind })))
+            }))
+            .when(left == 0, |v| v.child(div().text_xs().text_color(theme.green).child(t(LANG, "git.merge.all_done"))))
+            .child(
+                h_flex()
+                    .pt_1()
+                    .gap_1()
+                    .child(Button::new("git-merge-finish").primary().small().label(t(LANG, "git.merge.finish")).disabled(left > 0 || self.working).on_click(cx.listener(|this, _, window, cx| this.end_merge(true, window, cx))))
+                    .child(Button::new("git-merge-abort").ghost().small().text_color(theme.danger).label(t(LANG, "git.merge.abort")).disabled(self.working).on_click(cx.listener(|this, _, window, cx| this.end_merge(false, window, cx)))),
+            )
+            .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(t(LANG, "git.merge.abort_hint")))
+            .into_any_element()
+    }
+
+    /// ↓ Lo que viene: the new commits and files, the clash forecast, how to join and "Traer".
+    fn render_incoming(&self, inc: &Incoming, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let n = inc.commits.len();
+        let ahead = self.status.ahead;
+        let mine: std::collections::HashSet<&str> = self.status.changes.iter().map(|c| c.path.as_str()).collect();
+        let clash: Vec<String> = self.predicted.clone().unwrap_or_default();
+        let added: u32 = inc.files.iter().map(|f| f.added).sum();
+        let removed: u32 = inc.files.iter().map(|f| f.removed).sum();
+        let when = self.last_fetch.map(|t| {
+            let s = t.elapsed().as_secs();
+            if s < 60 { t_now() } else { tf(LANG, "git.when.mins", &[("n", &(s / 60).to_string())]) }
+        });
+        let strategy = self.strategy;
+        let choice = |id: &'static str, st: Strategy, key: &str, hint: &str| {
+            let on = strategy == st;
+            v_flex()
+                .id(id)
+                .flex_1()
+                .p_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(if on { theme.yellow } else { theme.border })
+                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(if on { theme.foreground } else { theme.secondary_foreground }).child(t(LANG, key)))
+                .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(t(LANG, hint)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.strategy = st;
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .mx_2()
+            .mt_1()
+            .p_2()
+            .gap_1()
+            .rounded(px(8.))
+            .bg(theme.cyan.opacity(0.06))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().font_weight(FontWeight::BOLD).text_color(theme.foreground).child(tf(LANG, "git.in.title", &[("up", &inc.upstream)])))
+                    .children(when.map(|w| div().text_size(px(10.5)).text_color(theme.muted_foreground).child(w))),
+            )
+            .child(div().text_xs().text_color(theme.muted_foreground).child(tf(LANG, "git.in.summary", &[("n", &n.to_string()), ("files", &inc.files.len().to_string()), ("added", &added.to_string()), ("removed", &removed.to_string())])))
+            .children(inc.commits.iter().take(INCOMING_SHOWN).enumerate().map(|(i, c)| {
+                let hash = c.hash.clone();
+                h_flex()
+                    .id(("git-in-commit", i))
+                    .gap_2()
+                    .px_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(div().text_size(px(10.5)).font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(c.hash.clone()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).text_color(theme.foreground).child(c.subject.clone()))
+                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(c.author.clone()))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(GitPanelEvent::OpenCommit { hash: hash.clone() })))
+            }))
+            .when(n > INCOMING_SHOWN, |v| v.child(div().px_1().text_size(px(11.)).text_color(theme.muted_foreground).child(tf(LANG, "git.in.more", &[("n", &(n - INCOMING_SHOWN).to_string())]))))
+            .child(div().pt_1().text_size(px(10.5)).text_color(theme.muted_foreground).child(t(LANG, "git.in.files")))
+            .children(inc.files.iter().take(40).enumerate().map(|(i, f)| {
+                let path = f.path.clone();
+                let will_clash = clash.iter().any(|c| c == &f.path);
+                let touched = mine.contains(f.path.as_str());
+                let note = if will_clash {
+                    Some((t(LANG, "git.in.will_clash"), theme.danger))
+                } else if touched {
+                    Some((t(LANG, "git.in.touched"), theme.warning))
+                } else {
+                    None
+                };
+                h_flex()
+                    .id(("git-in-file", i))
+                    .gap_2()
+                    .px_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.list_hover))
+                    .child(div().w(px(12.)).text_size(px(11.)).text_color(match f.status { 'A' => theme.green, 'D' => theme.danger, _ => theme.warning }).child(f.status.to_string()))
+                    .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(12.)).font_family(theme.mono_font_family.clone()).child(f.path.clone()))
+                    .child(div().text_size(px(10.5)).text_color(theme.muted_foreground).child(format!("+{} −{}", f.added, f.removed)))
+                    .children(note.map(|(text, color)| div().text_size(px(10.5)).text_color(color).child(text)))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(GitPanelEvent::OpenIncomingDiff(path.clone()))))
+            }))
+            .when(ahead > 0, |v| {
+                v.child(div().pt_1().text_xs().text_color(theme.warning).child(tf(LANG, "git.in.diverged", &[("ahead", &ahead.to_string()), ("behind", &n.to_string())])))
+                    .child(h_flex().gap_1().child(choice("git-st-merge", Strategy::Merge, "git.in.merge", "git.in.merge_hint")).child(choice("git-st-rebase", Strategy::Rebase, "git.in.rebase", "git.in.rebase_hint")))
+            })
+            .when(!clash.is_empty(), |v| v.child(div().text_xs().text_color(theme.danger).child(tf(LANG, "git.in.clash", &[("files", &clash.join(", "))]))))
+            .when(!mine.is_empty(), |v| v.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(t(LANG, "git.in.stash_note"))))
+            .child(
+                h_flex()
+                    .pt_1()
+                    .gap_1()
+                    .child(Button::new("git-bring").primary().small().label(tf(LANG, "git.in.bring", &[("n", &n.to_string())])).disabled(busy).on_click(cx.listener(|this, _, window, cx| this.start_remote(Remote::Pull, window, cx)))),
+            )
+            .into_any_element()
     }
 
     /// Loads a commit's detail in the background the first time the mouse is over it.
@@ -806,6 +1161,13 @@ impl Render for GitPanel {
         let st = &self.status;
         let branch = st.branch.clone().unwrap_or_else(|| t(LANG, "git.detached"));
         let sync = format!("↑{} ↓{}", st.ahead, st.behind);
+        let merge_box = self.merge.clone().map(|m| self.render_merge(&m, cx));
+        let busy_now = self.working || self.remote.is_some();
+        let incoming_box = match (&self.merge, &self.incoming) {
+            (None, Some(inc)) if !inc.commits.is_empty() => Some(self.render_incoming(&inc.clone(), busy_now, cx)),
+            _ => None,
+        };
+        let st = &self.status;
         let staged_count = st.changes.iter().filter(|f| f.staged).count();
         let has_message = !self.message.read(cx).value().trim().is_empty();
         let busy = self.working || self.remote.is_some();
@@ -826,16 +1188,25 @@ impl Render for GitPanel {
                     Button::new("git-pull")
                         .ghost()
                         .small()
-                        .label(t(LANG, "git.pull"))
-                        .disabled(busy)
+                        .label(if st.behind > 0 { tf(LANG, "git.pull_n", &[("n", &st.behind.to_string())]) } else { t(LANG, "git.pull") })
+                        .disabled(busy || self.merge.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.start_remote(Remote::Pull, window, cx))),
+                )
+                .child(
+                    Button::new("git-check")
+                        .ghost()
+                        .small()
+                        .label("⟳")
+                        .tooltip(t(LANG, "git.in.check"))
+                        .disabled(busy || self.quiet_fetching)
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch_quiet(true, cx))),
                 )
                 .child(
                     Button::new("git-push")
                         .ghost()
                         .small()
                         .label(t(LANG, "git.push"))
-                        .disabled(busy)
+                        .disabled(busy || self.merge.is_some())
                         .on_click(cx.listener(|this, _, window, cx| this.start_remote(Remote::Push, window, cx))),
                 ),
         };
@@ -902,8 +1273,10 @@ impl Render for GitPanel {
             .children(picker)
             .children(new_branch_row)
             .children(self.render_pr_card(cx))
+            .children(merge_box)
             .child(div().px_2().child(remote_row))
             .children(problem)
+            .children(incoming_box)
             .child(self.render_group(true, cx))
             .child(self.render_group(false, cx))
             .child(
@@ -964,4 +1337,8 @@ impl Render for GitPanel {
                     )
             }))
     }
+}
+
+fn t_now() -> String {
+    t(LANG, "git.when.now")
 }

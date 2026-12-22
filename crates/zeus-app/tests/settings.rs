@@ -1,4 +1,4 @@
-use zeus_app::model::settings::{push_recent, Appearance, LeftView, Settings};
+use zeus_app::model::settings::{push_recent, Appearance, LeftView, Settings, UiMode};
 use zeus_core::testutil::TempDir;
 
 #[test]
@@ -17,7 +17,7 @@ fn missing_file_is_default() {
 #[test]
 fn roundtrip_save_load() {
     let d = TempDir::new("cfg");
-    let s = Settings { appearance: Appearance::Dark, theme: Some("Tokyo Night".into()), lang: Some("es".into()), ts_live_off: true, bottom_height: Some(300.), font_size: Some(15.), recent_folders: vec!["C:/a".into()], left_view: LeftView::Files, assistant_width: None, update_later: Some("0.2.3".into()) };
+    let s = Settings { appearance: Appearance::Dark, theme: Some("Tokyo Night".into()), lang: Some("es".into()), ts_live_off: true, bottom_height: Some(300.), font_size: Some(15.), recent_folders: vec!["C:/a".into()], left_view: LeftView::Files, assistant_width: None, update_later: Some("0.2.3".into()), ui_mode: UiMode::Focus };
     s.save(d.path()).unwrap();
     assert_eq!(Settings::load(d.path()), s);
 }
@@ -118,4 +118,14 @@ fn startup_opens_the_last_project_that_still_exists() {
     // Nothing recent left: start empty.
     assert_eq!(startup_folder(None, &[gone]), None);
     assert_eq!(startup_folder(None, &[]), None);
+}
+
+#[test]
+fn ui_mode_defaults_to_calm_and_is_saved() {
+    assert_eq!(Settings::default().ui_mode, UiMode::Calm);
+    let d = TempDir::new("cfg");
+    std::fs::write(d.path().join("settings.toml"), "ui_mode = \"full\"\n").unwrap();
+    assert_eq!(Settings::load(d.path()).ui_mode, UiMode::Full);
+    std::fs::write(d.path().join("settings.toml"), "appearance = \"dark\"\n").unwrap();
+    assert_eq!(Settings::load(d.path()).ui_mode, UiMode::Calm, "an old settings file opens in Calma");
 }

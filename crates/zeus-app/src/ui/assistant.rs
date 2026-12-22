@@ -178,6 +178,8 @@ pub struct WorktreeBar {
 impl EventEmitter<AssistantEvent> for AssistantPanel {}
 
 pub struct AssistantPanel {
+    /// Calma/Foco: messages as plain text with who speaks, no bubbles or borders.
+    pub plain: bool,
     /// Every chat of the project that was opened in this session, by chat id.
     chats: HashMap<String, Chat>,
     /// The chat on screen.
@@ -259,6 +261,7 @@ impl AssistantPanel {
         })
         .detach();
         AssistantPanel {
+            plain: false,
             chats: HashMap::new(),
             active: None,
             queued: HashMap::new(),
@@ -1057,6 +1060,18 @@ impl AssistantPanel {
                         .child(t(LANG, "rewind.link"))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(AssistantEvent::Rewind { hash: hash.clone() })))
                 });
+                if self.plain {
+                    return v_flex()
+                        .relative()
+                        .group(group.clone())
+                        .gap(px(2.))
+                        .text_sm()
+                        .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(t(LANG, "ai.who_you")))
+                        .child(div().text_color(theme.foreground).child(text.clone()))
+                        .children(rewind)
+                        .child(copy_button(("ai-copy-u", i), copy, group))
+                        .into_any_element();
+                }
                 h_flex()
                     .justify_end()
                     .child(
@@ -1078,7 +1093,7 @@ impl AssistantPanel {
                     )
                     .into_any_element()
             }
-            Item::Assistant(text) => render_assistant(i, text, &theme),
+            Item::Assistant(text) => render_assistant(i, text, &theme, self.plain),
             Item::Thought(text) => {
                 let open = self.open_thoughts.contains(&i);
                 v_flex()
@@ -1380,21 +1395,14 @@ fn logo() -> std::sync::Arc<Image> {
 }
 
 /// An assistant bubble: prose with **bold** and `code`, fenced code in mono, each with its Copiar.
-fn render_assistant(i: usize, text: &str, theme: &Theme) -> AnyElement {
+fn render_assistant(i: usize, text: &str, theme: &Theme, plain: bool) -> AnyElement {
     let group: SharedString = format!("ai-asst-{i}").into();
-    let mut col = v_flex()
-        .relative()
-        .group(group.clone())
-        .max_w(relative(0.92))
-        .px(px(12.))
-        .py(px(10.))
-        .gap_2()
-        .rounded(px(10.))
-        .bg(theme.popover)
-        .border_1()
-        .border_color(theme.border)
-        .text_sm()
-        .text_color(theme.secondary_foreground);
+    let mut col = v_flex().relative().group(group.clone()).gap_2().text_sm().text_color(theme.secondary_foreground);
+    col = if plain {
+        col.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("Claude"))
+    } else {
+        col.max_w(relative(0.92)).px(px(12.)).py(px(10.)).rounded(px(10.)).bg(theme.popover).border_1().border_color(theme.border)
+    };
     for (j, block) in parse_markdown(text).into_iter().enumerate() {
         col = col.child(match block {
             Block::Text(s, spans) => {

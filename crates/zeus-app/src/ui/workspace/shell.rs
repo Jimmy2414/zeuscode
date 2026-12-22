@@ -213,7 +213,12 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_map(window, cx))),
                 )
             });
-        let body = match self.left {
+        v_flex().size_full().child(title).child(self.render_left_body(cx))
+    }
+
+    /// What the side panel shows for the chosen section.
+    fn render_left_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.left {
             LeftTab::Servers => div().flex_1().min_h_0().child(self.render_servers(cx)).into_any_element(),
             LeftTab::Plans => div().flex_1().min_h_0().child(self.render_plans(cx)).into_any_element(),
             LeftTab::Brain => div().flex_1().min_h_0().child(self.render_brain(cx)).into_any_element(),
@@ -228,19 +233,22 @@ impl Workspace {
             LeftTab::Files => div().flex_1().min_h_0().px_1().child(self.render_tree(cx)).into_any_element(),
             LeftTab::Search => div().flex_1().min_h_0().child(self.search.clone()).into_any_element(),
             LeftTab::Git => div().flex_1().min_h_0().child(self.git.clone()).into_any_element(),
-        };
-        v_flex().size_full().child(title).child(body)
+        }
     }
 
     pub(super) fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let open = self.tabs.active().map(|t| t.path.clone());
+        let plain = self.settings.ui_mode != UiMode::Full;
         tree(&self.tree_state, move |ix, entry, _selected, _window, cx| {
             view.update(cx, |_, cx| {
                 let theme = cx.theme().clone();
                 let item = entry.item();
                 let active = !entry.is_folder() && open.as_ref().is_some_and(|p| p.as_path() == Path::new(item.id.as_str()));
-                let lead = if entry.is_folder() {
+                let lead = if plain && !entry.is_folder() {
+                    // Calma/Foco: no file icons; a small dot marks the open file.
+                    div().w(px(10.)).flex_none().flex().justify_center().child(div().size(px(4.)).rounded_full().when(active, |d| d.bg(theme.yellow))).into_any_element()
+                } else if entry.is_folder() {
                     div()
                         .w(px(10.))
                         .flex_none()
@@ -266,7 +274,7 @@ impl Workspace {
                     .rounded(px(7.))
                     .text_sm()
                     .text_color(if active { theme.foreground } else { theme.secondary_foreground })
-                    .when(active, |l| l.bg(theme.list_active).border_l_2().border_color(theme.yellow))
+                    .when(active && !plain, |l| l.bg(theme.list_active).border_l_2().border_color(theme.yellow))
                     .child(
                         h_flex()
                             .gap_2()
@@ -347,5 +355,305 @@ impl Workspace {
             .border_color(theme.border)
             .child(dots)
             .child(div().id("tab-strip").flex_1().min_w_0().h_full().overflow_x_scroll().child(h_flex().h_full().items_start().children(tabs)))
+    }
+}
+
+
+/// The name of a side section for the Calma header and Ctrl+K.
+pub(super) fn left_label(tab: LeftTab) -> String {
+    let key = match tab {
+        LeftTab::Chats => "chats.title",
+        LeftTab::Servers => "servers.title",
+        LeftTab::Plans => "plans.title",
+        LeftTab::Brain => "brain.title",
+        LeftTab::Supabase => "supa.title",
+        LeftTab::Api => "api.title",
+        LeftTab::Linear => "linear.title",
+        LeftTab::Files => "panel.files",
+        LeftTab::Search => "search.title",
+        LeftTab::Git => "git.title",
+    };
+    t(LANG, key)
+}
+
+/// The sections the palette (Ctrl+K) can open, by id.
+pub(super) const PANELS: [(&str, LeftTab); 10] = [
+    ("files", LeftTab::Files),
+    ("search", LeftTab::Search),
+    ("git", LeftTab::Git),
+    ("chats", LeftTab::Chats),
+    ("plans", LeftTab::Plans),
+    ("servers", LeftTab::Servers),
+    ("brain", LeftTab::Brain),
+    ("api", LeftTab::Api),
+    ("linear", LeftTab::Linear),
+    ("supabase", LeftTab::Supabase),
+];
+
+impl Workspace {
+    /// Opens a side section from the palette (never folds it, unlike a second click).
+    pub(super) fn open_left(&mut self, tab: LeftTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.left_open = false;
+        self.pick_left(tab, window, cx);
+    }
+
+    /// The side panel: in Completa with its title; in Calma/Foco with the sections written as words.
+    pub(super) fn render_left_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.settings.ui_mode == UiMode::Full {
+            return self.render_left(cx).into_any_element();
+        }
+        let theme = cx.theme().clone();
+        let main = [LeftTab::Files, LeftTab::Search, LeftTab::Git, LeftTab::Chats];
+        let changes = self.git.read(cx).count();
+        let waiting = self.chats.chats.iter().filter(|c| self.assistant.read(cx).dot(&c.id) == crate::model::chat::ChatDot::NeedsYou).count();
+        let merging = self.git.read(cx).merge_state().is_some();
+        let word = |id: (&'static str, usize), label: String, on: bool, badge: Option<(String, Hsla)>| {
+            h_flex()
+                .id(id)
+                .flex_none()
+                .gap(px(3.))
+                .cursor_pointer()
+                .text_color(if on { theme.foreground } else { theme.muted_foreground })
+                .hover(|s| s.text_color(theme.foreground))
+                .child(label)
+                .children(badge.map(|(b, c)| div().text_size(px(10.)).text_color(c).child(b)))
+        };
+        let mut row = h_flex().px(px(18.)).pt_1().pb_3().gap(px(12.)).flex_none().text_size(px(11.5));
+        for (i, tab) in main.into_iter().enumerate() {
+            let badge = match tab {
+                LeftTab::Git if merging => Some(("!".to_string(), theme.danger)),
+                LeftTab::Git if changes > 0 => Some((changes.to_string(), theme.muted_foreground)),
+                LeftTab::Chats if waiting > 0 => Some((waiting.to_string(), theme.warning)),
+                _ => None,
+            };
+            row = row.child(word(("left-word", i), left_label(tab), self.left == tab, badge).on_click(cx.listener(move |this, _, window, cx| this.open_left(tab, window, cx))));
+        }
+        // Another section opened from Ctrl+K shows as a fifth word while it is open.
+        if !main.contains(&self.left) {
+            row = row.child(word(("left-word", 9), left_label(self.left), true, None));
+        }
+        let view = cx.entity();
+        let peek = self.left_peek;
+        v_flex()
+            .id("left-box")
+            .size_full()
+            .when(peek, |d| {
+                d.on_hover(move |hovered, _, cx| {
+                    if !*hovered {
+                        view.update(cx, |this, cx| {
+                            if this.left_peek {
+                                this.left_peek = false;
+                                this.left_open = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+            })
+            .child(row)
+            .child(self.render_left_body(cx))
+            .into_any_element()
+    }
+
+    /// Foco: a thin strip at the left edge; the mouse on it shows the side panel.
+    pub(super) fn render_peek_edge(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        div()
+            .id("peek-edge")
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(6.))
+            .hover(|s| s.bg(theme.yellow.opacity(0.25)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered && !this.left_open {
+                    this.left_open = true;
+                    this.left_peek = true;
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// The path of the open file relative to the project, split for the top line.
+    fn crumbs(&self) -> (String, Vec<String>) {
+        let project = self.root.as_ref().and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t(LANG, "project.none"));
+        let parts = match (self.tabs.active(), self.root.as_ref()) {
+            (Some(tab), Some(root)) => tab.path.strip_prefix(root).unwrap_or(&tab.path).components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect(),
+            (Some(tab), None) => tab.path.file_name().map(|n| vec![n.to_string_lossy().into_owned()]).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        (project, parts)
+    }
+
+    /// Calma/Foco: one quiet line in place of the menu bar and the status bar — where you are, ▶,
+    /// errors, branch, Claude, and Ctrl+K for everything else.
+    pub(super) fn render_topline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (project, parts) = self.crumbs();
+        let n = parts.len();
+        let merging = self.git.read(cx).merge_state().is_some();
+        let crumbs = h_flex()
+            .flex_none()
+            .max_w(relative(0.45))
+            .min_w_0()
+            .overflow_hidden()
+            .gap_1()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .id("top-project")
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.foreground))
+                    .child(project)
+                    .on_click(cx.listener(|this, _, window, cx| this.on_open_palette(&OpenPalette, window, cx))),
+            )
+            .children(parts.into_iter().enumerate().map(|(i, p)| {
+                let (sep, fg) = (theme.muted_foreground.opacity(0.6), theme.foreground);
+                let last = i + 1 == n;
+                h_flex()
+                    .gap_1()
+                    .flex_none()
+                    .child(div().text_color(sep).child("/"))
+                    .child(div().when(last, |d| d.text_color(fg)).child(p))
+            }));
+        let dirty = self.tabs.active().is_some_and(|t| t.dirty);
+        h_flex()
+            .w_full()
+            .h(px(38.))
+            .flex_none()
+            .px(px(18.))
+            .gap(px(18.))
+            .child(crumbs)
+            .when(dirty, |h| h.child(div().flex_none().size(px(6.)).rounded_full().bg(theme.yellow)))
+            .when(merging, |h| {
+                h.child(
+                    div()
+                        .id("top-merging")
+                        .flex_none()
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(theme.danger)
+                        .child(t(LANG, "ui.merging"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_left(LeftTab::Git, window, cx))),
+                )
+            })
+            .child(div().flex_1().min_w_0().child(self.render_status(true, cx)))
+            .child(
+                div()
+                    .id("top-palette")
+                    .flex_none()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground.opacity(0.7))
+                    .hover(|s| s.text_color(theme.foreground))
+                    .child("Ctrl+K")
+                    .on_click(cx.listener(|this, _, window, cx| this.on_open_palette(&OpenPalette, window, cx))),
+            )
+    }
+
+    /// Calma: the open files as plain words; the active one bright, a yellow dot when unsaved.
+    pub(super) fn render_tabs_plain(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let active = self.tabs.active_index();
+        let tabs = self.tabs.tabs().iter().enumerate().map(|(ix, tab)| {
+            let is_active = Some(ix) == active;
+            let name = tab.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let group: SharedString = format!("ptab-{ix}").into();
+            h_flex()
+                .id(("ptab", ix))
+                .group(group.clone())
+                .flex_none()
+                .max_w(px(TAB_MAX_W))
+                .gap_1()
+                .cursor_pointer()
+                .text_color(if is_active { theme.foreground } else { theme.muted_foreground })
+                .hover(|s| s.text_color(theme.foreground))
+                .when(tab.dirty, |h| h.child(div().flex_none().size(px(5.)).rounded_full().bg(theme.yellow)))
+                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
+                .child(
+                    div()
+                        .id(("ptab-close", ix))
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .opacity(0.)
+                        .group_hover(group.clone(), |s| s.opacity(1.))
+                        .hover(|s| s.text_color(theme.foreground))
+                        .child("×")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.stash_active(cx);
+                            this.close_tab(ix, window, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.stash_active(cx);
+                    this.tabs.set_active(ix);
+                    this.show_active_tab(window, cx);
+                }))
+        });
+        h_flex()
+            .id("plain-tabs")
+            .w_full()
+            .h(px(26.))
+            .flex_none()
+            .px(px(18.))
+            .gap(px(16.))
+            .text_xs()
+            .overflow_x_scroll()
+            .children(tabs)
+    }
+
+    /// Foco: one small line over the code — the file, and the other open files as dim words.
+    pub(super) fn render_focus_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let active = self.tabs.active_index();
+        let others = self.tabs.tabs().iter().enumerate().filter(|(ix, _)| Some(*ix) != active).map(|(ix, tab)| {
+            let name = tab.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            div()
+                .id(("ftab", ix))
+                .flex_none()
+                .cursor_pointer()
+                .text_color(theme.muted_foreground.opacity(0.6))
+                .hover(|s| s.text_color(theme.foreground))
+                .child(name)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.stash_active(cx);
+                    this.tabs.set_active(ix);
+                    this.show_active_tab(window, cx);
+                }))
+        });
+        h_flex().flex_none().pt_2().pb_3().pl(px(46.)).gap(px(14.)).text_xs().text_color(theme.muted_foreground).children(others)
+    }
+
+    /// Shows the Foco shortcuts hint for a few seconds.
+    pub(super) fn show_focus_hint(&mut self, cx: &mut Context<Self>) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        self.focus_hint_until = Some(until);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(5100)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    pub(super) fn render_focus_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.settings.ui_mode != UiMode::Focus || !self.focus_hint_until.is_some_and(|t| std::time::Instant::now() < t) {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        Some(
+            div()
+                .absolute()
+                .bottom(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(div().px_3().py_1().rounded(px(6.)).bg(theme.popover).text_xs().text_color(theme.muted_foreground).child(t(LANG, "ui.focus_hint")))
+                .into_any_element(),
+        )
     }
 }

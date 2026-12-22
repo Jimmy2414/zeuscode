@@ -19,6 +19,19 @@ pub enum LeftView {
     Map,
 }
 
+/// How much of the window shows at once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    /// Everything at hand: menu, icon column, tab strip and status bar (ZeusCode until 0.2.7).
+    Full,
+    /// One line on top, plain tabs, the side panel without icons; the rest through Ctrl+K.
+    #[default]
+    Calm,
+    /// Only the code, centered; panels open with their shortcuts (Ctrl+B, Ctrl+J, Ctrl+L, Ctrl+K).
+    Focus,
+}
+
 /// User settings, stored in `%APPDATA%\ZeusCode\settings.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -47,6 +60,9 @@ pub struct Settings {
     /// The version whose update window got "Más tarde": it does not open by itself again.
     #[serde(default)]
     pub update_later: Option<String>,
+    /// Completa / Calma / Foco.
+    #[serde(default)]
+    pub ui_mode: UiMode,
 }
 
 const MAX_RECENT: usize = 8;
